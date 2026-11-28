@@ -103,17 +103,21 @@ def test_an_uncancelled_pass_still_processes_everything() -> None:
     assert len(processed) == 8
 
 
-def test_scheduler_abort_requests_cancellation() -> None:
-    """``abort`` has to reach the worker threads, not just the loop's own flag."""
-    from auto_ontology.ingestion_service.semantic_scheduler import SemanticScheduler
+def test_cancellation_is_per_tenant() -> None:
+    """Stopping one tenant's compilation must leave another's running."""
+    from auto_ontology.tenancy import Tenant, tenant_context
 
-    scheduler = SemanticScheduler()
-    assert is_cancelled() is False
-
-    scheduler.abort()
-
+    other = Tenant(
+        code="other",
+        schema="other",
+        store_url="postgresql://u@h/o",
+        source_schema="other",
+        source_url="postgresql://u@h/s",
+    )
+    request_cancel()
     assert is_cancelled() is True
-    assert scheduler.aborting is True
+    with tenant_context(other):
+        assert is_cancelled() is False
 
 
 def test_cancelling_a_backlog_larger_than_the_pool_drains_cleanly() -> None:

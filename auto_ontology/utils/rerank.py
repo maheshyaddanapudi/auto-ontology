@@ -36,6 +36,11 @@ _RERANK_API_KEY = resolve("RERANK", "API_KEY")
 _TIMEOUT_S = 30.0
 
 
+def is_rerank_configured() -> bool:
+    """Whether a reranking endpoint is configured at all. It is optional."""
+    return bool(_RERANK_ENDPOINT and _RERANK_MODEL)
+
+
 def get_rerank_kwargs() -> dict[str, str]:
     """Keyword args for :func:`rerank_hits` (remote NeMo reranking endpoint)."""
     return {

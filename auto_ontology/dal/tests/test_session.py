@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from auto_ontology.tenancy import TenantThreadPoolExecutor as ThreadPoolExecutor
 
 import pytest
 

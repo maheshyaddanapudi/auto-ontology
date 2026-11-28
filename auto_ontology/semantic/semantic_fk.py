@@ -39,7 +39,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
+
+from auto_ontology.tenancy import TenantThreadPoolExecutor as ThreadPoolExecutor
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -224,7 +226,7 @@ def _resolve_semantic_fks(database_name: str) -> int:
     retriever = _build_retriever(database_name)
     if retriever is None:
         logger.warning(
-            "resolve_semantic_fks: EMBED_API_KEY not set — skipping LLM/VDB path "
+            "resolve_semantic_fks: no embedding model configured — skipping LLM/VDB path "
             "for %d column(s)",
             len(llm_queue),
         )
@@ -439,8 +441,8 @@ def _resolve_connector(database_name: str) -> SQLDatabase | None:
 
 
 def _build_retriever(database_name: str) -> Retriever | None:
-    """Build a Retriever backed by the semantic VDB, or None when the API key is absent."""
-    if not _NVIDIA_API_KEY:
+    """Build a Retriever backed by the semantic VDB, or None with no embed model."""
+    if not (_EMBED_ENDPOINT and _EMBED_MODEL):
         return None
 
     return Retriever(

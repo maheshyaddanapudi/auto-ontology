@@ -20,13 +20,14 @@ from typing import Any, Iterator
 import psycopg
 import pytest
 
-from auto_ontology.infra.postgres import get_postgres_connection_string
+from auto_ontology.tenancy import current_tenant
 from auto_ontology.utils.embedding import EmbedParams
 from auto_ontology.utils.embedding_rows import build_embed_row
 from auto_ontology.vdb.postgres import PostgresVDB
 from auto_ontology.vdb.records import to_vdb_records, write_embedded_rows
 
-_DIMENSIONS = 2048
+_DIMENSIONS = 64
+_SCHEMA = "pytest_tenant"
 
 
 def _row(node_id: str, embedding: Any, text: str = "orders table") -> dict:
@@ -110,7 +111,7 @@ def _unit(axis: int) -> list[float]:
 
 @pytest.fixture
 def vdb() -> Iterator["PostgresVDB"]:
-    connection_string = get_postgres_connection_string()
+    connection_string = current_tenant().store_url
     try:
         psycopg.connect(connection_string, connect_timeout=3).close()
     except Exception as exc:  # noqa: BLE001 -- no database, nothing to assert
@@ -120,14 +121,16 @@ def vdb() -> Iterator["PostgresVDB"]:
     store = PostgresVDB(
         connection_string=connection_string,
         collection_name=name,
-        schema_name="vdb",
+        schema_name=_SCHEMA,
+        search_path=f"{_SCHEMA},public",
+        vector_size=_DIMENSIONS,
     )
     try:
         yield store
     finally:
         store.close()
         with psycopg.connect(connection_string) as conn:
-            conn.execute(f"DROP TABLE IF EXISTS vdb.{name}")
+            conn.execute(f"DROP TABLE IF EXISTS {_SCHEMA}.{name}")
 
 
 def test_written_rows_come_back_from_a_search(
@@ -190,7 +193,7 @@ def _turn(node_id: str, conversation_id: str, axis: int) -> dict:
 def _count(vdb: Any) -> int:
     with psycopg.connect(vdb.connection_string) as conn:
         return conn.execute(
-            f"SELECT count(*) FROM vdb.{vdb.collection_name}"
+            f"SELECT count(*) FROM {_SCHEMA}.{vdb.collection_name}"
         ).fetchone()[0]
 
 
@@ -202,7 +205,7 @@ def test_an_upsert_replaces_the_vector_rather_than_adding_a_copy(vdb: Any) -> No
     with psycopg.connect(vdb.connection_string) as conn:
         content, vector = conn.execute(
             f"SELECT langchain_metadata ->> 'id', embedding::text "
-            f"FROM vdb.{vdb.collection_name}"
+            f"FROM {_SCHEMA}.{vdb.collection_name}"
         ).fetchone()
     assert content == "t1"
     # The second vector, not the first. One row with the right id is also what
@@ -224,15 +227,3 @@ def test_a_plain_write_still_appends(vdb: Any) -> None:
     vdb.run(to_vdb_records([_turn("t1", "c1", 0)]))
 
     assert _count(vdb) == 2
-
-
-def test_clearing_one_conversation_leaves_the_others(vdb: Any) -> None:
-    vdb.run(to_vdb_records([_turn("a", "c1", 0), _turn("b", "c2", 1)]), upsert=True)
-
-    assert vdb.delete_by_conversation("shared", "c1") == 1
-    with psycopg.connect(vdb.connection_string) as conn:
-        left = conn.execute(
-            f"SELECT langchain_metadata ->> 'conversation_id' "
-            f"FROM vdb.{vdb.collection_name}"
-        ).fetchall()
-    assert left == [("c2",)]

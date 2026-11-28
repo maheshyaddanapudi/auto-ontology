@@ -5,7 +5,7 @@
 """SqlAttribute reads and writes.
 
 Orchestration — SQL validation, connector resolution, VDB lifecycle — stays in
-``auto_ontology/server/sql_attributes/service.py``. This module only touches the store.
+``auto_ontology.semantic.sql_attribute_service.py``. This module only touches the store.
 
 Two rules run through every read here and are the easiest things to lose:
 
@@ -30,7 +30,7 @@ from auto_ontology.dal.session import store, write_transaction
 from auto_ontology.dal.sql_fragments import column_description_expr
 from auto_ontology.dal.tags import TARGET_SQL_ATTRIBUTE, fetch_tags_map
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
-from auto_ontology.server.sql_utils import SqlParseError
+from auto_ontology.utils.sql_validation import SqlParseError
 from auto_ontology.utils.sql_equivalence import sql_equivalence_key
 
 logger = logging.getLogger(__name__)

@@ -105,10 +105,10 @@ def _ingest(database_name: str, *, deny: str | None = None) -> None:
     from auto_ontology.catalog.table_filter import from_connection
     from auto_ontology.connectors.registry import create_connector
 
-    connector = create_connector(
-        _pg_dsn(database_name),
-        table_filter=from_connection({"table_deny_regex": deny} if deny else None),
-    )
+    connector = create_connector(_pg_dsn(database_name))
+    table_filter = from_connection({"table_deny_regex": deny} if deny else None)
+    if table_filter.active:
+        connector.table_filter = table_filter
     try:
         ingest_catalog(connector)
     finally:

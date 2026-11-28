@@ -28,12 +28,34 @@ from sqlalchemy import distinct, func, or_, select
 
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.session import store, write_transaction
-from auto_ontology.server.zones.utils import format_zone
 
 logger = logging.getLogger(__name__)
 
 #: API label for each tier, as callers expect to receive it.
 _API_LABEL = {"database": "database", "schema": "schema", "table": "table"}
+
+
+LABEL_ZONE = "Zone"
+
+
+def format_zone(
+    row: dict,
+    *,
+    items: list[dict] | list[str] | None = None,
+    enabled: bool | None = None,
+) -> dict:
+    """Shape a zone row as a payload."""
+    result = {
+        "id": row["id"],
+        "name": row["name"],
+        "description": row.get("description"),
+        "color": row.get("color"),
+        "label": LABEL_ZONE,
+        "enabled": enabled if enabled is not None else row.get("enabled", True),
+    }
+    if items is not None:
+        result["items"] = items
+    return result
 
 
 def _classify_items(item_ids: list[str]) -> dict[str, list[str]]:

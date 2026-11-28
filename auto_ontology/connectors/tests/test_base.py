@@ -109,13 +109,7 @@ def test_get_queries_defaults_to_24_hours() -> None:
 
 
 def test_every_shipped_connector_subclasses_the_base() -> None:
-    shipped = [
-        connectors.DatabricksDatabase,
-        connectors.DuckDBDatabase,
-        connectors.HeavyDBDatabase,
-        connectors.PostgresDatabase,
-        connectors.SnowflakeDatabase,
-    ]
+    shipped = [connectors.PostgresDatabase]
     for cls in shipped:
         assert issubclass(cls, SQLDatabase), cls.__name__
         assert not cls.__abstractmethods__, f"{cls.__name__} is still abstract"

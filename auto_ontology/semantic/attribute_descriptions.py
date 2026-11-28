@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from auto_ontology.tenancy import TenantThreadPoolExecutor as ThreadPoolExecutor
 from typing import Any
 
 from auto_ontology.dal.attributes import (

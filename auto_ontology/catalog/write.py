@@ -15,7 +15,7 @@ from auto_ontology.catalog.store.db import (
     update_diff_from_existing_schema,
 )
 from auto_ontology.catalog.store.indexes import add_indices
-from concurrent.futures import ThreadPoolExecutor
+from auto_ontology.tenancy import TenantThreadPoolExecutor as ThreadPoolExecutor
 from auto_ontology.catalog.parsers import schemas_parser
 from auto_ontology.catalog.sql_parse import populate_queries
 from auto_ontology.catalog.store.schemas import (

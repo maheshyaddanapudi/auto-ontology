@@ -28,34 +28,31 @@ issues.
 
 ## Development setup
 
-You need Python 3.12 or 3.13, [uv](https://docs.astral.sh/uv/), Docker, and Node.js 22
-with [pnpm](https://pnpm.io/) for the frontend.
+You need Python 3.12 or 3.13, [uv](https://docs.astral.sh/uv/), and a Postgres
+with pgvector (the `postgres` service in `docker-compose.yml` is one).
 
 ```bash
-uv sync --extra kumo                   # Python dependencies, including Kumo
-(cd frontend && pnpm install)          # frontend dependencies
+uv sync
 ```
 
-The `kumo` extra ships wheels for Linux and Apple silicon only. On an Intel Mac,
-run `uv sync` without it; the Kumo tests then fail locally and run in CI.
-
-To run the whole stack locally, follow the [Quickstart](README.md#quickstart)
+To run the whole flow locally, follow the [Quickstart](README.md#quickstart)
 in the README.
 
 ## Checks before a pull request
 
 These are the checks CI runs.
 
-**Python lint and format:**
+**Lint and format:**
 
 ```bash
-uv run ruff check auto_ontology alembic dev_tools
-uv run ruff format --check auto_ontology alembic dev_tools
+uv run ruff check auto_ontology alembic dev_tools conftest.py
+uv run ruff format --check auto_ontology alembic dev_tools conftest.py
 ```
 
-**Python tests.** Many need Postgres with pgvector and the fixture databases.
-Use a dedicated container on its own port: the fixture seed resets every
-catalog and semantic row in the database it connects to.
+**Tests.** Most need Postgres with pgvector, and skip without it. Point the
+`POSTGRES_*` variables at a server you can create databases on; the suite
+provisions its own tenant schema (`pytest_tenant`) and scratch databases, and
+touches no other schema.
 
 ```bash
 docker run -d --name auto-ontology-test -p 127.0.0.1:5433:5432 \
@@ -64,28 +61,18 @@ docker run -d --name auto-ontology-test -p 127.0.0.1:5433:5432 \
 until docker exec auto-ontology-test pg_isready -U auto_ontology >/dev/null 2>&1; do sleep 1; done &&
 export POSTGRES_HOST=localhost POSTGRES_PORT=5433 POSTGRES_USER=auto_ontology \
   POSTGRES_PASSWORD=auto_ontology POSTGRES_DATABASE=auto_ontology &&
-uv run python -m dev_tools.fixtures.seed_fixtures &&
-uv run alembic upgrade head &&
-CONNECTION_STRINGS="postgresql://auto_ontology:auto_ontology@localhost:5433/pagila,sqlite:///$PWD/dev_tools/fixtures/sql/chinook.sqlite" \
-  uv run python -m dev_tools.fixtures.seed_graph_fixture --reset &&
 uv run pytest auto_ontology dev_tools -q
 ```
 
-**MCP server:** `uv run ruff check mcp && uv run ruff format --check mcp && (cd mcp && uv run pytest -q)`
-
-**Frontend:** `(cd frontend && pnpm lint && pnpm format:check && pnpm build)`
-
-**When you change an API model or route,** regenerate the OpenAPI specs; CI
-fails when the committed specs drift:
+**When you change the database schema** (`auto_ontology/dal/schema.py`), add an
+Alembic migration. Autogenerate diffs the models against one tenant's schema,
+so name a provisioned tenant:
 
 ```bash
-uv run python -m dev_tools.generate_backend_openapi
-(cd frontend && pnpm openapi)
+uv run alembic -x tenant=<code> revision --autogenerate -m "describe the change"
 ```
 
-**When you change the database schema** (`auto_ontology/dal/schema.py`), add an
-Alembic migration with `uv run alembic revision --autogenerate -m "describe the
-change"`. CI runs `alembic check`.
+CI runs `alembic check` against a freshly provisioned tenant.
 
 ## Pull requests
 
@@ -102,13 +89,8 @@ After you open it:
 
 - **CI:** a maintainer approves the workflows for first-time contributors. Until
   then, checks show as waiting.
-- **Automated review:** CodeRabbit reviews every pull request. Address each
-  comment, or reply with your reasoning. Every review thread must be resolved
-  before merge.
 - **Approval:** a code owner (see `.github/CODEOWNERS`) must approve. Commits
   pushed after an approval can require a fresh one.
-- **Skills:** changes under `skills/` are re-signed by a maintainer
-  (`/nvskills-ci`) before merge.
 
 ## Copyright and license headers
 

@@ -1,131 +1,155 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FastAPI application entry-point — middleware, routers, lifespan."""
+"""The Auto Ontology service.
+
+One FastAPI app. It runs the ingest-and-compile pipeline for each tenant and
+serves the resulting ontology to the agent that consumes it. Every data route
+is scoped to a tenant by its path (``/api/tenants/{tenant}/...``).
+
+Usage::
+
+    uv run python -m auto_ontology.server
+"""
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
 from auto_ontology.env import load_env
-
-import logging
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
 
 load_env()
 
+from auto_ontology.bootstrap import TenantReadiness, ensure_tenant  # noqa: E402
+from auto_ontology.infra.feature_flags import read_flag  # noqa: E402
+from auto_ontology.pipeline.runner import PipelineManager  # noqa: E402
+from auto_ontology.server.routes import router  # noqa: E402
+from auto_ontology.tenancy import (  # noqa: E402
+    NoTenantError,
+    TenantConfigError,
+    UnknownTenantError,
+    auto_create_enabled,
+    list_tenants,
+)
+from auto_ontology.version import get_app_version  # noqa: E402
+
 logger = logging.getLogger(__name__)
 
-from auto_ontology.version import get_app_version  # noqa: E402
-from auto_ontology.dal import close_store  # noqa: E402
-from auto_ontology.dal.schema_version import require_current_schema  # noqa: E402
-from auto_ontology.server.chat.router import router as chat_router  # noqa: E402
-from auto_ontology.server.chat.worker import get_pool, shutdown_pool  # noqa: E402
-from auto_ontology.server.connections.router import router as connections_router  # noqa: E402
-from auto_ontology.server.datasources.router import router as datasources_router  # noqa: E402
-from auto_ontology.server.exploration.router import router as exploration_router  # noqa: E402
-from auto_ontology.server.health.router import router as health_router  # noqa: E402
-from auto_ontology.server.metadata.router import router as metadata_router  # noqa: E402
-from auto_ontology.server.rules.router import router as rules_router  # noqa: E402
-from auto_ontology.server.semantic_compilation.router import (  # noqa: E402
-    router as semantic_compilation_router,
-)
-from auto_ontology.server.sql_attributes.router import router as sql_attributes_router  # noqa: E402
-from auto_ontology.server.users.router import router as users_router  # noqa: E402
-from auto_ontology.server.zones.router import router as zones_router  # noqa: E402
-from auto_ontology.server.tags.router import router as tags_router  # noqa: E402
-from auto_ontology.server.terms.router import router as terms_router  # noqa: E402
-from auto_ontology.server.model_interchange.router import (  # noqa: E402
-    router as model_interchange_router,
-)
-from auto_ontology.server.search.router import router as search_router  # noqa: E402
+
+def _interval_seconds() -> float:
+    """Seconds between automatic pipeline runs; 0 disables them."""
+    try:
+        return max(0.0, float(os.environ.get("PIPELINE_INTERVAL_HOURS", "0"))) * 3600
+    except ValueError:
+        return 0.0
+
+
+async def _run_all(app: FastAPI) -> None:
+    """Start a pipeline run for every ready tenant that is not already running."""
+    readiness: dict[str, TenantReadiness] = app.state.readiness
+    for tenant in list_tenants():
+        if not readiness.get(tenant.code) or not readiness[tenant.code].ready:
+            # Re-check: a tenant provisioned since startup becomes usable
+            # without restarting the service.
+            readiness[tenant.code] = await asyncio.to_thread(ensure_tenant, tenant)
+        if readiness[tenant.code].ready:
+            app.state.pipelines.start(tenant)
+
+
+async def _scheduler(app: FastAPI, *, run_now: bool, interval: float) -> None:
+    if run_now:
+        await _run_all(app)
+    while interval > 0:
+        await asyncio.sleep(interval)
+        await _run_all(app)
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
-    # Before anything else: refuse to serve against a schema this build does not
-    # expect. Here rather than in `create_app` deliberately — the OpenAPI spec
-    # generator builds the app with no database at all (see that docstring), so
-    # requiring one to construct it would break the spec check in CI. The
-    # lifespan runs only when the app is actually served, which covers both
-    # documented commands: `python -m auto_ontology.server` and `uvicorn ... --factory`.
-    require_current_schema()
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    tenants = list_tenants()  # raises TenantConfigError on a bad configuration
+    logger.info(
+        "Starting with %d tenant(s): %s (schema/table creation %s)",
+        len(tenants),
+        ", ".join(tenant.code for tenant in tenants) or "none",
+        "enabled" if auto_create_enabled() else "disabled",
+    )
+    app.state.pipelines = PipelineManager()
+    # One tenant whose store is missing or stale must not stop the others from
+    # being served, so readiness is per tenant and never fatal here.
+    app.state.readiness = {
+        tenant.code: await asyncio.to_thread(ensure_tenant, tenant)
+        for tenant in tenants
+    }
 
-    # Kick off the chat worker pool's initial warm spawn at boot. The pool
-    # itself is lazy on first use, but eagerly initialising here means the
-    # very first chat request doesn't pay a cold start.
-    get_pool()
+    run_now = read_flag("PIPELINE_RUN_ON_STARTUP", default=False)
+    interval = _interval_seconds()
+    task = (
+        asyncio.create_task(_scheduler(app, run_now=run_now, interval=interval))
+        if run_now or interval > 0
+        else None
+    )
     try:
         yield
     finally:
-        # Tear down warm subprocesses before exiting so we don't leak them.
-        shutdown_pool()
+        if task is not None:
+            task.cancel()
+        from auto_ontology.connectors.registry import invalidate_connectors_cache
+        from auto_ontology.dal import close_store
+        from auto_ontology.utils.retriever import close_retrievers
+
+        invalidate_connectors_cache()
+        close_retrievers()
         close_store()
 
 
 def create_app() -> FastAPI:
-    """Build the API app without serving it.
-
-    Kept separate from ``main`` so tooling — the OpenAPI spec generator,
-    tests — can construct the app and read ``app.openapi()`` without
-    starting uvicorn.
-    """
-    app = FastAPI(title="Auto Ontology API", lifespan=lifespan)
-
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:3000",
-            "http://localhost:3000",
-        ],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+    app = FastAPI(
+        title="Auto Ontology",
+        version=get_app_version(),
+        description=(
+            "Multi-tenant ontology layer: ingests each tenant's Postgres schema, "
+            "compiles a semantic layer over it, and serves it from pgvector."
+        ),
+        lifespan=lifespan,
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
     )
 
-    app.include_router(
-        datasources_router, prefix="/api", tags=["datasources", "connectors"]
-    )
-    app.include_router(exploration_router, prefix="/api", tags=["exploration"])
-    app.include_router(connections_router, prefix="/api", tags=["connections"])
-    app.include_router(chat_router, prefix="/api", tags=["chat"])
-    app.include_router(metadata_router, prefix="/api", tags=["metadata"])
-    app.include_router(health_router, prefix="/api", tags=["health"])
-    app.include_router(sql_attributes_router, prefix="/api", tags=["sql-attributes"])
-    app.include_router(
-        semantic_compilation_router, prefix="/api", tags=["semantic-compilation"]
-    )
-    app.include_router(zones_router, prefix="/api", tags=["zones"])
-    app.include_router(users_router, prefix="/api", tags=["users"])
-    app.include_router(tags_router, prefix="/api", tags=["tags"])
-    app.include_router(rules_router, prefix="/api", tags=["rules"])
-    app.include_router(terms_router, prefix="/api", tags=["terms"])
-    app.include_router(
-        model_interchange_router, prefix="/api", tags=["model-interchange"]
-    )
-    app.include_router(search_router, prefix="/api", tags=["search"])
+    @app.exception_handler(UnknownTenantError)
+    def unknown_tenant(request: Request, exc: UnknownTenantError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
 
+    @app.exception_handler(NoTenantError)
+    def no_tenant(request: Request, exc: NoTenantError) -> JSONResponse:
+        logger.error("Tenant-scoped code ran without a tenant: %s", request.url.path)
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+    @app.exception_handler(TenantConfigError)
+    def bad_config(request: Request, exc: TenantConfigError) -> JSONResponse:
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+    app.include_router(router, prefix="/api")
     return app
 
 
 def main() -> None:
-    logger.info("Starting Auto Ontology API server — app version %s", get_app_version())
-
-    app = create_app()
-
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=3001,
-        log_config=None,
+        create_app(),
+        host=os.environ.get("HOST", "0.0.0.0"),
+        port=int(os.environ.get("PORT", "3001")),
     )
 
 

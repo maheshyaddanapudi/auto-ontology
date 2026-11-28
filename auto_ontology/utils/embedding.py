@@ -23,14 +23,16 @@ from __future__ import annotations
 import itertools
 import logging
 import math
+import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 
 import httpx
 from openai import APIStatusError, Omit, OpenAI
+
+from auto_ontology.tenancy import TenantThreadPoolExecutor as ThreadPoolExecutor
 
 from auto_ontology.utils.model_config import resolve
 from auto_ontology.vdb.records import write_embedded_rows
@@ -44,13 +46,20 @@ logger = logging.getLogger(__name__)
 
 InputType = Literal["passage", "query"]
 
-# Model ids (matched as substrings) whose endpoint drops ``input_type`` and
-# needs the prefix in the text instead. Without it every vector shares one
-# dominant direction and similarity ranking is close to random; models that do
-# honour ``input_type`` get slightly worse with the prefix added on top. Only
-# the inference-api nvfp4 deployment drops it: the hosted
-# ``nvidia/nemotron-3.5-embed-1b`` on build.nvidia.com honours ``input_type``.
-_TEXT_PREFIXED_MODELS = ("nemotron-3.5-embed-1b-nvfp4",)
+# Asymmetric embedding models want to know whether a text is a stored passage
+# or a search query. How that is said differs by server, so both ways are
+# opt-in and a plain OpenAI-compatible request is the default:
+#
+# * ``EMBED_QUERY_PREFIX`` / ``EMBED_PASSAGE_PREFIX`` are prepended to the text
+#   (e.g. ``query: `` / ``passage: `` for the E5 family, or an instruction
+#   string for BGE). Empty by default.
+# * ``EMBED_SEND_INPUT_TYPE=true`` adds the NIM-style ``input_type`` and
+#   ``truncate`` fields to the request body, for a server that reads them. A
+#   strict OpenAI-compatible server rejects unknown fields, hence off.
+_PREFIX_ENV: dict[str, str] = {
+    "query": "EMBED_QUERY_PREFIX",
+    "passage": "EMBED_PASSAGE_PREFIX",
+}
 
 # Each field falls back to DEFAULT_MODELS_<field>.
 _EMBED_ENDPOINT = resolve("EMBED", "ENDPOINT")
@@ -150,9 +159,24 @@ def _client(params: EmbedParams) -> OpenAI:
 
 
 def _text_prefix(model_name: str, input_type: InputType) -> str:
-    if any(model in model_name for model in _TEXT_PREFIXED_MODELS):
-        return f"{input_type}: "
-    return ""
+    """The configured prefix for *input_type* texts, or none."""
+    return os.environ.get(_PREFIX_ENV[input_type], "")
+
+
+def _extra_body(params: "EmbedParams", input_type: InputType) -> dict[str, Any] | None:
+    """Server-specific request fields, or ``None`` for a plain OpenAI request."""
+    if os.environ.get("EMBED_SEND_INPUT_TYPE", "").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return None
+    return {
+        "input_type": input_type,
+        "truncate": "END",
+        "modality": params.embed_modality,
+    }
 
 
 def embed_texts(
@@ -189,11 +213,7 @@ def embed_texts(
             model=params.model_name,
             input=[prefix + stripped[i] for i in indices],
             encoding_format="float",
-            extra_body={
-                "input_type": input_type,
-                "truncate": "END",
-                "modality": params.embed_modality,
-            },
+            extra_body=_extra_body(params, input_type),
             timeout=timeout or params.request_timeout_s,
             extra_headers=None if params.api_key else _NO_AUTH,
         )
@@ -355,7 +375,7 @@ def batch_embed_chunks(
 
     Generating instead of returning is what lets the caller write each chunk to
     the VDB while the next one is still embedding — see
-    :func:`auto_ontology.ingestion_service.ingest.run_ingest`. Yields nothing when *rows*
+    :func:`auto_ontology.pipeline.ingest.run_ingest`. Yields nothing when *rows*
     is empty; the caller decides whether that is an error.
     """
     import pandas as pd

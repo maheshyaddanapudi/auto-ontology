@@ -5,7 +5,9 @@
 """Parse SQL against the catalog and persist the resulting Sql nodes."""
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
+
+from auto_ontology.tenancy import TenantThreadPoolExecutor as ThreadPoolExecutor
 import logging
 import time
 import uuid

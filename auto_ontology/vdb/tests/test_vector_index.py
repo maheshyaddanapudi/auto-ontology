@@ -2,23 +2,19 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The collection's HNSW index must actually be reachable from the store's query.
+"""A vector table's HNSW index must be reachable from the store's own query.
 
 Nothing fails when it isn't: the same rows come back, in the same order, just
-slowly. Measured on 51,200 rows the difference was 175ms versus 0.36ms, and the
-only place it shows up is a latency graph. So the assertion is on the *plan*.
+slowly, and the only place it shows up is a latency graph. So the assertion is
+on the *plan*, for the table exactly as ``vector_table_ddl`` creates it.
 
-Two ways to get this wrong, and both look fine until you read a plan:
+Two widths, because the column type follows the width:
 
-* **Indexing the cast instead of the column.** pgvector caps HNSW at 2000
-  dimensions for ``vector`` and the model emits 2048, so the tempting fix is an
-  expression index on ``(embedding::halfvec(2048))``. Postgres matches an
-  expression index syntactically, and ``PGVectorStore`` emits the plain
-  ``embedding <=> $1`` -- which never matches it. Hence the column itself is
-  ``halfvec``; see ``PostgresVDB._create_vector_index``.
-* **Assuming the parameter's type has to match.** It does not: pgvector casts
-  the *parameter* (``embedding <=> ($1)::halfvec``), which is free, and the
-  index is still used.
+* up to 2000 dimensions the column is ``vector`` and is indexed directly;
+* beyond that pgvector cannot index ``vector``, so the column is ``halfvec``.
+  Typing the column -- rather than indexing a cast of it -- is what keeps the
+  plain ``embedding <=> $1`` that ``PGVectorStore`` writes on the index: an
+  expression index is matched syntactically and would be silently skipped.
 
 ``enable_seqscan = off`` makes the check independent of table size -- at the few
 rows a fixture holds Postgres would prefer a sequential scan either way, and the
@@ -27,101 +23,90 @@ test would prove nothing.
 
 from __future__ import annotations
 
+import os
 import uuid
+from collections.abc import Iterator
 
 import psycopg
 import pytest
 
-from auto_ontology.infra.postgres import get_postgres_connection_string
+from auto_ontology.tenancy import current_tenant
+from auto_ontology.vdb.postgres import vector_table_ddl
 
-_DIMENSIONS = 2048
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("POSTGRES_USER"), reason="needs Postgres (POSTGRES_USER)"
+)
+
+
+def _pgvector_version(conn: psycopg.Connection) -> tuple[int, ...]:
+    row = conn.execute(
+        "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+    ).fetchone()
+    return tuple(int(part) for part in row[0].split(".")) if row else (0,)
 
 
 @pytest.fixture
-def collection():
-    """A collection shaped like the one ``init_vectorstore_table`` creates."""
+def table() -> Iterator[tuple[str, str]]:
+    """``(schema, name)`` of a throwaway vector table in the tenant's schema."""
+    tenant = current_tenant()
     name = f"probe_{uuid.uuid4().hex[:8]}"
     try:
-        conn = psycopg.connect(get_postgres_connection_string(), connect_timeout=3)
-    except Exception as exc:  # noqa: BLE001 -- no database, nothing to assert
-        pytest.skip(f"postgres not reachable: {exc}")
-
-    with conn:
-        with conn.cursor() as cur:
-            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            cur.execute("CREATE SCHEMA IF NOT EXISTS vdb")
-            # `vector`, exactly as langchain_postgres creates it -- the ALTER to
-            # halfvec is the thing under test, not a precondition of it.
-            cur.execute(
-                f"CREATE TABLE vdb.{name} ("
-                "  langchain_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),"
-                "  content text,"
-                f" embedding vector({_DIMENSIONS}),"
-                "  database_name varchar(100),"
-                "  label varchar(100),"
-                "  langchain_metadata jsonb)"
-            )
-        conn.commit()
-    try:
-        yield name
+        yield tenant.schema, name
     finally:
-        with psycopg.connect(get_postgres_connection_string()) as cleanup:
-            with cleanup.cursor() as cur:
-                cur.execute(f"DROP TABLE IF EXISTS vdb.{name}")
-            cleanup.commit()
+        with psycopg.connect(tenant.store_url) as conn:
+            conn.execute(f'DROP TABLE IF EXISTS "{tenant.schema}"."{name}"')
+            conn.commit()
 
 
-def _index_the_collection(name: str) -> None:
-    """What ``PostgresVDB._create_vector_index`` does, against *name*."""
-    with psycopg.connect(get_postgres_connection_string()) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"ALTER TABLE vdb.{name} "
-                f"ALTER COLUMN embedding TYPE halfvec({_DIMENSIONS})"
-            )
-            cur.execute(
-                f"CREATE INDEX IF NOT EXISTS ix_hnsw_{name}_embedding "
-                f"ON vdb.{name} USING hnsw (embedding halfvec_cosine_ops)"
-            )
+def _create(schema: str, name: str, dimensions: int) -> None:
+    with psycopg.connect(current_tenant().store_url) as conn:
+        for statement in vector_table_ddl(schema, name, dimensions):
+            conn.execute(statement)
         conn.commit()
 
 
-def _plan(name: str) -> str:
+def _plan(schema: str, name: str, dimensions: int) -> str:
     """The plan for the query ``PGVectorStore`` writes: a vector-typed parameter."""
-    vector = "[" + ",".join("0.1" for _ in range(_DIMENSIONS)) + "]"
-    with psycopg.connect(get_postgres_connection_string()) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SET enable_seqscan = off")
-            cur.execute(
-                f"EXPLAIN SELECT langchain_id FROM vdb.{name} "
-                f"ORDER BY embedding <=> '{vector}'::vector({_DIMENSIONS}) LIMIT 5"
-            )
-            return "\n".join(row[0] for row in cur.fetchall())
+    vector = "[" + ",".join("0.1" for _ in range(dimensions)) + "]"
+    with psycopg.connect(current_tenant().store_url) as conn:
+        conn.execute("SET enable_seqscan = off")
+        rows = conn.execute(
+            f'EXPLAIN SELECT langchain_id FROM "{schema}"."{name}" '
+            f"ORDER BY embedding <=> '{vector}'::vector({dimensions}) LIMIT 5"
+        ).fetchall()
+    return "\n".join(row[0] for row in rows)
 
 
-def test_the_plain_vector_column_cannot_be_indexed(collection) -> None:
-    """The constraint the halfvec column exists to work around."""
-    with psycopg.connect(get_postgres_connection_string()) as conn:
-        with conn.cursor() as cur:
-            with pytest.raises(psycopg.errors.ProgramLimitExceeded):
-                cur.execute(
-                    f"CREATE INDEX ON vdb.{collection} "
-                    "USING hnsw (embedding vector_cosine_ops)"
-                )
+def test_a_narrow_embedding_is_a_vector_column_and_search_uses_its_index(
+    table: tuple[str, str],
+) -> None:
+    schema, name = table
+    _create(schema, name, 384)
 
+    plan = _plan(schema, name, 384)
 
-def test_search_uses_the_index(collection) -> None:
-    """The store's own query shape has to reach it, not just some query."""
-    assert "Index Scan" not in _plan(collection), "indexed before being indexed"
-    _index_the_collection(collection)
-    plan = _plan(collection)
     assert "Index Scan" in plan, f"the search fell back to a scan:\n{plan}"
-    assert f"ix_hnsw_{collection}_embedding" in plan
+    assert f"ix_hnsw_{name}_embedding" in plan
 
 
-def test_the_parameter_is_cast_not_the_column(collection) -> None:
-    """Casting the column instead would put the index out of reach again."""
-    _index_the_collection(collection)
-    plan = _plan(collection)
-    # `embedding <=> ($1)::halfvec`, not `(embedding)::halfvec <=> ...`
+def test_a_wide_embedding_is_a_halfvec_column_and_search_uses_its_index(
+    table: tuple[str, str],
+) -> None:
+    with psycopg.connect(current_tenant().store_url) as conn:
+        if _pgvector_version(conn) < (0, 7):
+            pytest.skip("halfvec needs pgvector 0.7 or newer")
+    schema, name = table
+    _create(schema, name, 2048)
+
+    plan = _plan(schema, name, 2048)
+
+    assert "Index Scan" in plan, f"the search fell back to a scan:\n{plan}"
+    # `embedding <=> ($1)::halfvec`, not `(embedding)::halfvec <=> ...`: casting
+    # the column instead would put the index out of reach again.
     assert "(embedding)::halfvec" not in plan, f"the column is being cast:\n{plan}"
+
+
+def test_the_ddl_is_idempotent(table: tuple[str, str]) -> None:
+    schema, name = table
+    _create(schema, name, 64)
+    _create(schema, name, 64)

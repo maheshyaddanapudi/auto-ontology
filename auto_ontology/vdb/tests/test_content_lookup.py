@@ -12,7 +12,7 @@ import uuid
 import psycopg
 import pytest
 
-from auto_ontology.infra.postgres import get_postgres_connection_string
+from auto_ontology.tenancy import current_tenant
 from auto_ontology.vdb.postgres import PostgresVDB
 
 
@@ -21,7 +21,7 @@ def vdb():
     """A collection shaped like the one ``init_vectorstore_table`` creates."""
     name = f"lookup_{uuid.uuid4().hex[:8]}"
     try:
-        conn = psycopg.connect(get_postgres_connection_string(), connect_timeout=3)
+        conn = psycopg.connect(current_tenant().store_url, connect_timeout=3)
     except Exception as exc:  # noqa: BLE001 -- no database, nothing to assert
         pytest.skip(f"postgres not reachable: {exc}")
 
@@ -33,28 +33,27 @@ def vdb():
     ]
     with conn:
         with conn.cursor() as cur:
-            cur.execute("CREATE SCHEMA IF NOT EXISTS vdb")
             cur.execute(
-                f"CREATE TABLE vdb.{name} ("
+                f"CREATE TABLE pytest_tenant.{name} ("
                 "  langchain_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),"
                 "  content text,"
                 "  langchain_metadata jsonb)"
             )
             cur.executemany(
-                f"INSERT INTO vdb.{name} (content, langchain_metadata) VALUES (%s, %s)",
+                f"INSERT INTO pytest_tenant.{name} (content, langchain_metadata) VALUES (%s, %s)",
                 [(text, json.dumps({"id": node_id})) for node_id, text in rows],
             )
         conn.commit()
     try:
         yield PostgresVDB(
-            connection_string=get_postgres_connection_string(),
+            connection_string=current_tenant().store_url,
             collection_name=name,
-            schema_name="vdb",
+            schema_name="pytest_tenant",
         )
     finally:
-        with psycopg.connect(get_postgres_connection_string()) as cleanup:
+        with psycopg.connect(current_tenant().store_url) as cleanup:
             with cleanup.cursor() as cur:
-                cur.execute(f"DROP TABLE IF EXISTS vdb.{name}")
+                cur.execute(f"DROP TABLE IF EXISTS pytest_tenant.{name}")
             cleanup.commit()
 
 
@@ -79,13 +78,13 @@ def test_no_ids_asks_nothing(vdb: PostgresVDB) -> None:
 
 def test_a_collection_not_yet_created_holds_nothing() -> None:
     try:
-        psycopg.connect(get_postgres_connection_string(), connect_timeout=3).close()
+        psycopg.connect(current_tenant().store_url, connect_timeout=3).close()
     except Exception as exc:  # noqa: BLE001
         pytest.skip(f"postgres not reachable: {exc}")
     vdb = PostgresVDB(
-        connection_string=get_postgres_connection_string(),
+        connection_string=current_tenant().store_url,
         collection_name=f"absent_{uuid.uuid4().hex[:8]}",
-        schema_name="vdb",
+        schema_name="pytest_tenant",
     )
 
     assert vdb.ids_with_content_containing(["a-email"], "Sample values:") == []

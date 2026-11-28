@@ -13,25 +13,24 @@ Two entry points, used by every read and write in the DAL:
   work. Nesting reuses the outermost scope, so a routine that calls another
   transactional routine still commits once.
 
-**Pooling.** The DAL is called from three places with different concurrency
-shapes: FastAPI request handlers, ingestion ``ThreadPoolExecutor`` threads
-(``write_to_graph`` fans out), and a *spawned* chat-worker subprocess
-(:mod:`auto_ontology.server.chat.worker`). SQLAlchemy's ``QueuePool`` is thread-safe, and
-the ``ContextVar`` holding the active transaction is per-thread and per-task, so
-two threads inside ``write_transaction`` get genuinely separate transactions
-rather than trampling one connection.
+**Pooling.** The DAL is called from two places with different concurrency
+shapes: FastAPI request handlers and the pipeline's ``ThreadPoolExecutor``
+threads (``write_to_graph`` fans out). SQLAlchemy's ``QueuePool`` is
+thread-safe, and the ``ContextVar`` holding the active transaction is
+per-thread and per-task, so two threads inside ``write_transaction`` get
+genuinely separate transactions rather than trampling one connection.
 
-The subprocess is the case worth naming: a pool cannot be inherited across a
-fork, and file descriptors carried into a child produce corruption that only
-shows under load. :func:`dispose_engine` exists for that reason and is called on
-process boundaries; ``spawn`` (which is what the worker uses) starts a fresh
-interpreter and so builds its own engine anyway.
+**Tenancy.** There is one engine per tenant store, chosen from
+:func:`auto_ontology.tenancy.current_tenant`, and every connection it opens has
+``search_path`` pinned to that tenant's schema. Nothing in the DAL names a
+schema or filters by tenant; isolation is a property of the connection.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -40,7 +39,7 @@ from typing import Any
 from sqlalchemy import Connection, create_engine, text
 from sqlalchemy.engine import Engine
 
-from auto_ontology.infra.postgres import get_postgres_connection_string
+from auto_ontology.tenancy import Tenant, current_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -50,28 +49,29 @@ logger = logging.getLogger(__name__)
 # writes. Read at call time so tests can shrink it without rewriting queries.
 IN_QUERY_BATCH = 1000
 
-# Auto Ontology's tables are unqualified and resolve through `search_path`, which
-# `get_engine` pins to `public` on every connection. There is deliberately no
-# schema constant: naming the default schema is what produced permanent
-# autogenerate drift and made Alembic stop recognising its own version table,
-# and a name that appears in one place inevitably has to be repeated in every
-# raw query, view definition, ops probe and chart comment. The pin is the one
-# exception, and it is an assertion about the connection rather than a name the
-# model reads.
+# Auto Ontology's tables are unqualified and resolve through `search_path`,
+# which `get_engine` pins to the current tenant's schema on every connection.
+# There is deliberately no schema on the table metadata: naming one is what
+# produced permanent autogenerate drift, and an unqualified name is what lets
+# one set of table definitions serve every tenant. The pin is an assertion
+# about the connection rather than a name the model reads.
 
-_engine: Engine | None = None
+#: Schema the ``vector`` and ``pg_trgm`` extensions are installed in. It trails
+#: the tenant schema on ``search_path`` so their types and operators resolve;
+#: no tenant table is ever created there.
+EXTENSION_SCHEMA = os.environ.get("PG_EXTENSION_SCHEMA", "public").strip() or "public"
+
+_engines: dict[tuple[str, str], Engine] = {}
+_engines_lock = threading.Lock()
 _active: ContextVar[StoreConn | None] = ContextVar("_active_pg_conn", default=None)
 
 
-def sqlalchemy_url() -> str:
-    """The shared Postgres URL, pinned to the psycopg 3 driver.
+def _psycopg_url(url: str) -> str:
+    """Pin a bare ``postgresql://`` URL to the psycopg 3 driver.
 
-    ``get_postgres_connection_string()`` returns a bare ``postgresql://`` URL,
-    which SQLAlchemy resolves to **psycopg2** — a package this repo does not
-    install. The rewrite mirrors ``auto_ontology/vdb/postgres.py``'s ``_to_async_url``,
-    which does the same thing for asyncpg.
+    SQLAlchemy resolves the bare scheme to **psycopg2**, a package this repo
+    does not install.
     """
-    url = get_postgres_connection_string()
     if url.startswith("postgresql://"):
         return url.replace("postgresql://", "postgresql+psycopg://", 1)
     if url.startswith("postgres://"):
@@ -79,82 +79,76 @@ def sqlalchemy_url() -> str:
     return url
 
 
-def get_engine() -> Engine:
-    """The process-wide engine, built on first use."""
-    global _engine
-    if _engine is None:
-        _engine = create_engine(
-            sqlalchemy_url(),
-            pool_size=int(os.environ.get("AUTO_ONTOLOGY_PG_POOL_SIZE", "5")),
-            max_overflow=int(os.environ.get("AUTO_ONTOLOGY_PG_MAX_OVERFLOW", "5")),
-            # Recycle below any middlebox idle timeout, and check liveness
-            # before handing a connection out. Without pre_ping, a connection
-            # killed server-side surfaces as a failed query on an unrelated
-            # request rather than as a reconnect.
-            pool_recycle=1800,
-            pool_pre_ping=True,
-            # A TCP connect must not hang forever, and the case that matters is
-            # a *blackholed* database -- packets dropped with no RST -- which
-            # hangs rather than failing fast the way a refused connection does.
-            # Without a timeout every request that touches Postgres waits
-            # indefinitely and holds its worker, so the pool drains and the
-            # process stops serving requests that need no database at all.
-            #
-            # `/api/health` is the readiness probe, and it cannot report
-            # "degraded" if it never returns: it would time out, so the signal
-            # degrades from "the database is unreachable" to "the probe failed".
-            # Liveness (`/api/health/live`) touches nothing and keeps answering,
-            # which is correct -- a restart cannot fix someone else's network --
-            # but it also means nothing here self-heals, so the bound has to
-            # come from the connect itself.
-            #
-            # 3 seconds to match every other Postgres consumer in the repo
-            # (auto_ontology/server/chat/*_dal.py, auto_ontology/ingestion_service/history.py).
-            #
-            # `search_path` is pinned here, per connection, and not inherited.
-            # Every table in this metadata is unqualified, so `search_path` is
-            # the only thing deciding where a query lands, and the default is
-            # `"$user", public` -- where `"$user"` is inert only for as long as
-            # no schema shares the role's name. Create one and every unqualified
-            # statement silently retargets to it; that is not hypothetical, it
-            # is what happened when Auto Ontology's tables lived in a `auto_ontology` schema.
-            #
-            # `alembic/env.py` issues an `ALTER ROLE ... SET search_path` too,
-            # but that is not this guarantee and cannot stand in for it: it
-            # applies to whichever role runs the migration, which need not be
-            # the role the application connects as, and it deliberately swallows
-            # `insufficient_privilege` -- so on a managed database it may have
-            # done nothing at all, silently. This pin needs no privileges and
-            # covers the connections that actually serve requests.
-            #
-            # Safe to hardcode: `public` is the default anyway, and the two
-            # other schemas in the database are reached by owners that name
-            # theirs explicitly -- Prisma through `?schema=frontend` in its own
-            # URL, langchain_postgres through the `vdb` it is handed. Neither
-            # goes through this engine.
-            connect_args={
-                "connect_timeout": 3,
-                "options": "-c search_path=public",
-            },
-            future=True,
-        )
-    return _engine
+def sqlalchemy_url(tenant: Tenant | None = None) -> str:
+    """The SQLAlchemy URL of *tenant*'s ontology database (default: current)."""
+    return _psycopg_url((tenant or current_tenant()).store_url)
+
+
+def search_path(tenant: Tenant | None = None) -> str:
+    """The ``search_path`` every store connection for *tenant* runs with."""
+    schema = (tenant or current_tenant()).schema
+    if schema == EXTENSION_SCHEMA:
+        return schema
+    return f"{schema},{EXTENSION_SCHEMA}"
+
+
+def get_engine(tenant: Tenant | None = None) -> Engine:
+    """The pooled engine for *tenant*'s store (default: the current tenant).
+
+    One engine per (database, schema). Each connection it opens is pinned to
+    the tenant's schema through ``search_path``, so an unqualified table name
+    can only ever resolve inside that tenant -- raw SQL included.
+    """
+    tenant = tenant or current_tenant()
+    key = (tenant.store_url, tenant.schema)
+    engine = _engines.get(key)
+    if engine is not None:
+        return engine
+    with _engines_lock:
+        engine = _engines.get(key)
+        if engine is None:
+            engine = _engines[key] = create_engine(
+                sqlalchemy_url(tenant),
+                pool_size=int(os.environ.get("AUTO_ONTOLOGY_PG_POOL_SIZE", "5")),
+                max_overflow=int(os.environ.get("AUTO_ONTOLOGY_PG_MAX_OVERFLOW", "5")),
+                # Recycle below any middlebox idle timeout, and check liveness
+                # before handing a connection out. Without pre_ping, a
+                # connection killed server-side surfaces as a failed query on
+                # an unrelated request rather than as a reconnect.
+                pool_recycle=1800,
+                pool_pre_ping=True,
+                # A TCP connect must not hang forever: a blackholed database
+                # drops packets with no RST, so without a timeout every request
+                # that touches Postgres waits indefinitely and holds its worker.
+                #
+                # `search_path` is pinned here, per connection, and not
+                # inherited from the role or the database. Every table in the
+                # metadata is unqualified, so it is the only thing deciding
+                # which tenant a query lands in.
+                connect_args={
+                    "connect_timeout": 3,
+                    "options": f"-c search_path={search_path(tenant)}",
+                },
+                future=True,
+            )
+    return engine
 
 
 def dispose_engine() -> None:
-    """Close every pooled connection. Idempotent.
+    """Close every pooled connection of every tenant. Idempotent.
 
-    Called from ``auto_ontology.dal.close_store()`` on shutdown, and before handing a
-    process to a child, since pooled sockets must not be shared across a fork.
+    Called from ``auto_ontology.dal.close_store()`` on shutdown, and before
+    handing a process to a child, since pooled sockets must not be shared
+    across a fork.
     """
-    global _engine
-    if _engine is not None:
+    with _engines_lock:
+        engines = list(_engines.values())
+        _engines.clear()
+    for engine in engines:
         try:
-            _engine.dispose()
+            engine.dispose()
         except Exception:
             logger.warning("dispose_engine: engine failed to dispose", exc_info=True)
-        finally:
-            _engine = None
 
 
 def _rows(result: Any) -> list[dict[str, Any]]:
@@ -171,8 +165,12 @@ class StoreConn:
     intent at the call site, and Postgres needs no routing hint.
     """
 
-    def __init__(self, connection: Connection | None = None) -> None:
+    def __init__(
+        self, connection: Connection | None = None, tenant: Tenant | None = None
+    ) -> None:
         self._connection = connection
+        #: The tenant an open transaction belongs to; ``None`` when autocommit.
+        self.tenant = tenant
 
     def query(
         self, statement: Any, parameters: dict[str, Any] | None = None, **_: Any
@@ -204,7 +202,12 @@ class StoreConn:
 def store() -> StoreConn:
     """Return the active transaction, or an autocommitting handle."""
     active = _active.get()
-    return active if active is not None else StoreConn()
+    # A transaction opened for one tenant must never serve another's query:
+    # entering a different tenant_context inside the block gets an autocommit
+    # handle on that tenant's own engine instead.
+    if active is not None and active.tenant == current_tenant():
+        return active
+    return StoreConn()
 
 
 @contextmanager
@@ -215,13 +218,15 @@ def write_transaction() -> Iterator[None]:
     outermost transaction so the whole block stays a single unit of work —
     ``model_interchange``'s import depends on this.
     """
-    if _active.get() is not None:
+    tenant = current_tenant()
+    active = _active.get()
+    if active is not None and active.tenant == tenant:
         yield
         return
 
-    with get_engine().connect() as connection:
+    with get_engine(tenant).connect() as connection:
         transaction = connection.begin()
-        token = _active.set(StoreConn(connection))
+        token = _active.set(StoreConn(connection, tenant))
         try:
             yield
         except BaseException:

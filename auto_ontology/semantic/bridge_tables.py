@@ -30,12 +30,16 @@ from auto_ontology.dal.sql_attributes import (
 )
 from auto_ontology.dal.terms import get_term_record_for_table
 from auto_ontology.semantic.constants import SQL_ATTR_SOURCE_BRIDGE
-from auto_ontology.server.sql_attributes.service import create_sql_attribute
+from auto_ontology.semantic.sql_attribute_service import create_sql_attribute
 from auto_ontology.utils.llm_invoke import (
     get_llm_client,
     invoke_with_structured_output,
 )
-from auto_ontology.utils.rerank import get_rerank_kwargs, rerank_hits
+from auto_ontology.utils.rerank import (
+    get_rerank_kwargs,
+    is_rerank_configured,
+    rerank_hits,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +129,11 @@ def _pick_owner_term_id(
     ]
     hits = [h for h in hits if (h.get("text") or "").strip()]
     if not hits:
+        return terms[0]["id"]
+
+    if not is_rerank_configured():
+        # Reranking is optional. Without it the first target Term owns the
+        # attribute -- the same choice a failed rerank falls back to.
         return terms[0]["id"]
 
     try:

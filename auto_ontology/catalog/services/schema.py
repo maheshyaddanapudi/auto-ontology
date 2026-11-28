@@ -5,7 +5,7 @@
 """Add one schema's nodes and edges to the store."""
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from auto_ontology.tenancy import TenantThreadPoolExecutor as ThreadPoolExecutor
 from datetime import datetime
 from itertools import repeat
 from auto_ontology.catalog.normalize import chunks

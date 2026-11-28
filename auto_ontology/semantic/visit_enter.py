@@ -55,7 +55,7 @@ from auto_ontology.semantic.term_extractor import (
     apply_display_names_to_specs,
     extract_term,
 )
-from auto_ontology.server.sql_attributes.service import (
+from auto_ontology.semantic.sql_attribute_service import (
     SqlAttributeExpressionConflict,
     SqlAttributeNameConflict,
     create_sql_attribute,

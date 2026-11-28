@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
+
+from auto_ontology.tenancy import TenantThreadPoolExecutor as ThreadPoolExecutor
 from threading import Lock
 from typing import Any
 
@@ -29,7 +31,7 @@ from pydantic import BaseModel
 
 from auto_ontology.dal.terms import fetch_table_schema_map, fetch_terms_with_sqls
 from auto_ontology.semantic.constants import SEMANTIC_SOURCE, SQL_ATTR_SOURCE_SQL
-from auto_ontology.server.sql_attributes.service import (
+from auto_ontology.semantic.sql_attribute_service import (
     SqlAttributeExpressionConflict,
     SqlAttributeNameConflict,
     SqlAttributeSqlError,

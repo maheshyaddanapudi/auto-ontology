@@ -17,6 +17,11 @@ from psycopg_pool import ConnectionPool
 
 from auto_ontology.catalog.constants import TableTypes
 from auto_ontology.connectors.base import SQLDatabase, StatementTimeout
+from auto_ontology.infra.feature_flags import read_flag
+
+#: Marks this service's own source connections, so query-history ingestion can
+#: leave its introspection statements out.
+APPLICATION_NAME = "auto-ontology"
 
 
 def _fetch_frame(
@@ -47,8 +52,16 @@ class PostgresDatabase(SQLDatabase):
     supports_statement_timeout = True
     supports_read_only = True
 
-    def __init__(self, connection_string: str) -> None:
+    def __init__(
+        self, connection_string: str, schemas: list[str] | None = None
+    ) -> None:
         self._connection_string = connection_string
+        #: Ingestion allowlist: when set, only these schemas are introspected.
+        #: This is what confines a tenant's catalog to that tenant's schema in
+        #: a source database it shares with others.
+        self._schemas: list[str] | None = (
+            [str(schema) for schema in schemas] if schemas else None
+        )
         # Pool transparently replaces connections killed by server timeouts or
         # network middleboxes. `check_connection` runs a quick liveness probe
         # before handing a connection out; `max_idle`/`max_lifetime` cap how
@@ -56,7 +69,7 @@ class PostgresDatabase(SQLDatabase):
         # plausible firewall idle timeout fires.
         self._pool: ConnectionPool = ConnectionPool(
             connection_string,
-            kwargs={"autocommit": True},
+            kwargs={"autocommit": True, "application_name": APPLICATION_NAME},
             min_size=1,
             max_size=4,
             max_idle=300.0,
@@ -84,6 +97,21 @@ class PostgresDatabase(SQLDatabase):
     @property
     def database_name(self) -> str:
         return self._database_name
+
+    @property
+    def schemas(self) -> list[str] | None:
+        """The schemas introspection is limited to, or ``None`` for all."""
+        return list(self._schemas) if self._schemas else None
+
+    def _in_scope(self, column: str) -> tuple[str, list | None]:
+        """A predicate limiting *column* to the allowlist, and its parameters.
+
+        ``AND TRUE`` with no parameters when there is no allowlist, so each
+        introspection query reads the same either way.
+        """
+        if not self._schemas:
+            return "AND TRUE", None
+        return f"AND {column} = ANY(%s)", [self._schemas]
 
     # ------------------------------------------------------------------
     # Execution
@@ -161,7 +189,9 @@ class PostgresDatabase(SQLDatabase):
         view_type = TableTypes.VIEW
         materialized_view_type = TableTypes.MATERIALIZED_VIEW
         base_table_type = TableTypes.BASE_TABLE
-        return self.execute(f"""
+        scope, parameters = self._in_scope("n.nspname")
+        return self.execute(
+            f"""
             SELECT
                 n.nspname   AS table_schema,
                 c.relname   AS table_name,
@@ -173,7 +203,7 @@ class PostgresDatabase(SQLDatabase):
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-              AND n.nspname NOT LIKE 'pg\\_%'
+              AND left(n.nspname, 3) <> 'pg_'
               AND c.relispartition = false
               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
               -- Restores what information_schema filtered for free: a relation
@@ -181,8 +211,11 @@ class PostgresDatabase(SQLDatabase):
               -- text-to-SQL will offer it and every query dies with
               -- "permission denied".
               AND has_table_privilege(c.oid, 'SELECT')
+              {scope}
             ORDER BY n.nspname, c.relname
-        """)
+        """,
+            parameters,
+        )
 
     def get_columns(self) -> pd.DataFrame:
         """Columns for every relation :meth:`get_tables` returns.
@@ -209,7 +242,9 @@ class PostgresDatabase(SQLDatabase):
         catalogues, embeds and offers every table it cannot read, and every
         generated query against them dies with ``permission denied``.
         """
-        return self.execute("""
+        scope, parameters = self._in_scope("n.nspname")
+        return self.execute(
+            f"""
             SELECT
                 n.nspname                        AS table_schema,
                 c.relname                        AS table_name,
@@ -223,23 +258,36 @@ class PostgresDatabase(SQLDatabase):
             JOIN pg_class c ON c.oid = a.attrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-              AND n.nspname NOT LIKE 'pg\\_%'
+              AND left(n.nspname, 3) <> 'pg_'
               AND c.relispartition = false
               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
               AND has_table_privilege(c.oid, 'SELECT')
               AND a.attnum > 0
               AND NOT a.attisdropped
+              {scope}
             ORDER BY n.nspname, c.relname, a.attnum
-        """)
+        """,
+            parameters,
+        )
 
     def get_queries(self, hours: int = 24) -> pd.DataFrame:
-        """Return recent queries from ``pg_stat_activity``.
+        """Return recent queries from ``pg_stat_activity``, when enabled.
+
+        **Off unless ``INGEST_QUERY_HISTORY=true``.** ``pg_stat_activity`` is
+        database-wide: it shows the statements of every session in the source
+        database, whichever schema they touched. Where tenants share a source
+        database, one tenant's ingest would read another tenant's query text
+        -- literals included -- so reading it is a deliberate choice, for a
+        source database that holds a single tenant.
 
         Uses ``state_change`` as ``end_time`` and filters to the last ``hours``
-        hours. Excludes the current backend and rows with no recorded query.
+        hours. Excludes this service's own sessions (by ``application_name``),
+        whose introspection queries are not anyone's business logic.
         """
+        empty = pd.DataFrame(columns=["end_time", "query_text"])
+        if not read_flag("INGEST_QUERY_HISTORY", default=False):
+            return empty
         try:
-            # Todo: Add filter of exclude information schema and pg_catalog tables
             return self.execute(
                 """
                 SELECT
@@ -247,29 +295,38 @@ class PostgresDatabase(SQLDatabase):
                     query        AS query_text
                 FROM pg_stat_activity
                 WHERE pid != pg_backend_pid()
+                  AND datname = current_database()
+                  AND application_name <> %s
                   AND query IS NOT NULL
                   AND query <> ''
                   AND state_change >= now() - make_interval(hours => %s)
                 ORDER BY state_change DESC
                 """,
-                [hours],
+                [APPLICATION_NAME, hours],
             )
         except psycopg.Error:
-            return pd.DataFrame(columns=["end_time", "query_text"])
+            return empty
 
     def get_views(self) -> pd.DataFrame:
-        return self.execute("""
+        scope, parameters = self._in_scope("v.table_schema")
+        return self.execute(
+            f"""
             SELECT
                 v.table_schema     AS table_schema,
                 v.table_name       AS table_name,
                 v.view_definition  AS view_definition
             FROM information_schema.views v
             WHERE v.table_schema NOT IN ('pg_catalog', 'information_schema')
+              {scope}
             ORDER BY v.table_schema, v.table_name
-        """)
+        """,
+            parameters,
+        )
 
     def get_pks(self) -> pd.DataFrame:
-        return self.execute("""
+        scope, parameters = self._in_scope("tc.table_schema")
+        return self.execute(
+            f"""
             SELECT
                 kcu.table_schema         AS table_schema,
                 kcu.table_name           AS table_name,
@@ -281,8 +338,11 @@ class PostgresDatabase(SQLDatabase):
              AND tc.table_schema    = kcu.table_schema
             WHERE tc.constraint_type = 'PRIMARY KEY'
               AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
+              {scope}
             ORDER BY kcu.table_schema, kcu.table_name, kcu.ordinal_position
-        """)
+        """,
+            parameters,
+        )
 
     def get_fks(self) -> pd.DataFrame:
         """One row per (column, referenced column) pair of every declared foreign key.
@@ -304,7 +364,9 @@ class PostgresDatabase(SQLDatabase):
         in declared order; ``unnest`` over both zips them by position. Foreign
         keys whose tables are not catalogued are dropped later, in ``add_fks``.
         """
-        return self.execute("""
+        scope, parameters = self._in_scope("src_ns.nspname")
+        return self.execute(
+            f"""
             SELECT
                 src_ns.nspname   AS table_schema,
                 src.relname      AS table_name,
@@ -325,9 +387,12 @@ class PostgresDatabase(SQLDatabase):
                                      AND ref_col.attnum = key.ref_attnum
             WHERE con.contype = 'f'
               AND src_ns.nspname NOT IN ('pg_catalog', 'information_schema')
+              {scope}
             ORDER BY table_schema, table_name, column_name,
                      referenced_schema, referenced_table, referenced_column
-        """)
+        """,
+            parameters,
+        )
 
     # ------------------------------------------------------------------
     # Lifecycle

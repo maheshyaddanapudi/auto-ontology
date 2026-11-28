@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import random
 import time
 from typing import Any
@@ -14,7 +15,8 @@ from typing import Any
 from openai import APIConnectionError, APIStatusError
 
 from auto_ontology.utils.embedding import EmbedParams, embed_texts, get_embed_params
-from auto_ontology.vdb import get_data_vdb, get_semantic_vdb
+from auto_ontology.tenancy import Tenant, current_tenant
+from auto_ontology.vdb import DATA_VDB_COLLECTION, SEMANTIC_VDB_COLLECTION, get_vdb
 from auto_ontology.vdb.postgres import PostgresVDB
 
 logger = logging.getLogger(__name__)
@@ -127,46 +129,47 @@ def embed_query(text: str, params: EmbedParams | None = None) -> list[float] | N
     raise AssertionError("unreachable")
 
 
-_data_retriever: Retriever | None = None
-_semantic_retriever: Retriever | None = None
+#: One retriever per tenant and collection. Each holds a connection pool onto
+#: that tenant's vector table, so it is built once and reused.
+_retrievers: dict[tuple[Tenant, str], Retriever] = {}
+_retrievers_lock = threading.Lock()
+
+
+def _retriever(collection_name: str) -> Retriever:
+    key = (current_tenant(), collection_name)
+    with _retrievers_lock:
+        retriever = _retrievers.get(key)
+        if retriever is None:
+            retriever = _retrievers[key] = Retriever(
+                get_vdb(collection_name=collection_name), get_embed_params()
+            )
+        return retriever
 
 
 def get_data_objects_retriever() -> Retriever:
-    """Singleton retriever for the tabular / data-layer collection."""
-    global _data_retriever
-    if _data_retriever is None:
-        _data_retriever = Retriever(get_data_vdb(), get_embed_params())
-    return _data_retriever
+    """The current tenant's retriever for the tabular / data-layer collection."""
+    return _retriever(DATA_VDB_COLLECTION)
 
 
 def get_semantic_objects_retriever() -> Retriever:
-    """Singleton retriever for the semantic-layer (taxonomies) collection."""
-    global _semantic_retriever
-    if _semantic_retriever is None:
-        _semantic_retriever = Retriever(get_semantic_vdb(), get_embed_params())
-    return _semantic_retriever
-
-
-def _close_retriever_vdb(retriever: Retriever | None) -> None:
-    if retriever is None:
-        return
-    try:
-        retriever.vdb.close()
-    except Exception:
-        logger.exception("Failed to close PostgresVDB on retriever cleanup")
+    """The current tenant's retriever for the semantic-layer collection."""
+    return _retriever(SEMANTIC_VDB_COLLECTION)
 
 
 def close_retrievers() -> None:
-    """Dispose singleton retriever VDB pools so CLI/debug processes can exit.
+    """Dispose every retriever's VDB pool so CLI/debug processes can exit.
 
     ``PGEngine`` keeps a background asyncio loop and ThreadPoolExecutor workers,
     so a process that never disposes them exits later than it should. Calling
     this explicitly is the tidy path; ``PostgresVDB.close`` bounds the wait and
     skips it outright once the loop thread is gone, so neither route can wedge
-    at shutdown the way it once did.
+    at shutdown.
     """
-    global _data_retriever, _semantic_retriever
-    _close_retriever_vdb(_data_retriever)
-    _close_retriever_vdb(_semantic_retriever)
-    _data_retriever = None
-    _semantic_retriever = None
+    with _retrievers_lock:
+        retrievers = list(_retrievers.values())
+        _retrievers.clear()
+    for retriever in retrievers:
+        try:
+            retriever.vdb.close()
+        except Exception:
+            logger.exception("Failed to close PostgresVDB on retriever cleanup")

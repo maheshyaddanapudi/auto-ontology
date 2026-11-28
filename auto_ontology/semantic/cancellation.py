@@ -23,8 +23,7 @@ So the pass checks a flag at the points where stopping is safe and cheap:
 Tables already executing when the flag is set still finish; that is bounded by
 the pool width, which is the price of not orphaning a writer.
 
-The flag is process-wide because there is one compilation pass per ingestion
-service, and it is a :class:`threading.Event` rather than an asyncio one so the
+There is one flag per tenant, because each tenant compiles independently, and it is a :class:`threading.Event` rather than an asyncio one so the
 worker threads can read it without touching the loop.
 """
 
@@ -33,23 +32,34 @@ from __future__ import annotations
 import logging
 import threading
 
+from auto_ontology.tenancy import current_tenant
+
 logger = logging.getLogger(__name__)
 
-_cancelled = threading.Event()
+_events: dict[str, threading.Event] = {}
+_events_lock = threading.Lock()
+
+
+def _event() -> threading.Event:
+    """The current tenant's flag -- one tenant's stop must not stop another's."""
+    code = current_tenant().code
+    with _events_lock:
+        return _events.setdefault(code, threading.Event())
 
 
 def request_cancel() -> None:
-    """Ask the in-flight pass to stop at its next safe point."""
-    if not _cancelled.is_set():
+    """Ask the current tenant's in-flight pass to stop at its next safe point."""
+    event = _event()
+    if not event.is_set():
         logger.info("semantic: cancellation requested; stopping at the next table")
-    _cancelled.set()
+    event.set()
 
 
 def clear_cancel() -> None:
     """Drop a pending cancellation, so the next pass starts uncancelled."""
-    _cancelled.clear()
+    _event().clear()
 
 
 def is_cancelled() -> bool:
-    """Whether the running pass has been asked to stop."""
-    return _cancelled.is_set()
+    """Whether the current tenant's running pass has been asked to stop."""
+    return _event().is_set()

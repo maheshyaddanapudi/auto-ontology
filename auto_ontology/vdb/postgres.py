@@ -24,7 +24,7 @@ import psycopg
 from psycopg import sql
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-from langchain_postgres import Column, PGEngine, PGVectorStore
+from langchain_postgres import PGEngine, PGVectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +155,60 @@ def _pool_status(engine: PGEngine) -> str:
         return "?"
 
 
+#: pgvector caps an HNSW index over ``vector`` at this many dimensions. A wider
+#: embedding is stored as ``halfvec`` (float16), whose cap is 4000.
+_VECTOR_HNSW_MAX_DIM = 2000
+
+
+class VectorTableMissingError(RuntimeError):
+    """A vector table does not exist and this service may not create it."""
+
+
+def embedding_dimensions() -> int:
+    """Width of the embedding column, from ``EMBED_DIMENSIONS``.
+
+    Must match what the embedding model returns. Only read when a vector table
+    is created: a prebuilt table keeps the width it was built with.
+    """
+    return int(os.environ.get("EMBED_DIMENSIONS", "1024"))
+
+
+def vector_table_ddl(schema_name: str, table_name: str, vector_size: int) -> list[str]:
+    """The statements that create one vector table and its index.
+
+    The single definition of a vector table's shape: run by this module when
+    table creation is enabled, and printed by ``auto_ontology.bootstrap
+    --print-ddl`` for a database that is provisioned by hand. The columns are
+    the layout ``langchain_postgres.PGVectorStore`` reads and writes.
+
+    **The embedding column's type follows its width.** pgvector caps HNSW at
+    2000 dimensions for ``vector``, so a wider embedding is typed ``halfvec``
+    and indexed as such. Typing the *column* -- rather than indexing a cast --
+    is what lets the plain ``embedding <=> $1`` that ``PGVectorStore`` writes
+    use the index; an expression index is matched syntactically and would be
+    silently skipped. The tradeoff is float16 storage, which cosine ranking
+    over that many dimensions tolerates.
+    """
+    table = sql.Identifier(schema_name, table_name).as_string()
+    index = sql.Identifier(f"ix_hnsw_{table_name}_embedding").as_string()
+    wide = vector_size > _VECTOR_HNSW_MAX_DIM
+    column_type = (
+        f"halfvec({int(vector_size)})" if wide else f"vector({int(vector_size)})"
+    )
+    ops = "halfvec_cosine_ops" if wide else "vector_cosine_ops"
+    return [
+        f"CREATE TABLE IF NOT EXISTS {table} (\n"
+        f'    "langchain_id" UUID PRIMARY KEY,\n'
+        f'    "content" TEXT NOT NULL,\n'
+        f'    "embedding" {column_type} NOT NULL,\n'
+        f'    "{_DATABASE_METADATA_COLUMN}" VARCHAR(100),\n'
+        f'    "{_LABEL_METADATA_COLUMN}" VARCHAR(100),\n'
+        f'    "langchain_metadata" JSON\n'
+        f")",
+        f"CREATE INDEX IF NOT EXISTS {index} ON {table} USING hnsw (embedding {ops})",
+    ]
+
+
 class PostgresVDB:
     """Vector store backed by Postgres + pgvector via LangChain v2.
 
@@ -192,7 +246,13 @@ class PostgresVDB:
 
         self._engine: Optional[PGEngine] = None
         self._store: Optional[PGVectorStore] = None
-        self.vector_size: Optional[int] = kwargs.get("vector_size", 2048)
+        #: ``search_path`` for the store's own connections.
+        self.search_path: str = kwargs.get("search_path") or self.schema_name
+        #: Whether a missing table may be created on first write.
+        self.allow_create: bool = bool(kwargs.get("allow_create", True))
+        #: Width for a table this instance creates; ``None`` reads
+        #: ``EMBED_DIMENSIONS`` at that point.
+        self.vector_size: Optional[int] = kwargs.get("vector_size")
         # Resetting the database embeddings prior to ingestion
         # In order to support without recreate:
         # 1. The ingestion should return which tables/columns were added/updated/deleted
@@ -231,6 +291,10 @@ class PostgresVDB:
                     os.environ.get("AUTO_ONTOLOGY_VDB_MAX_OVERFLOW", "10")
                 ),
                 pool_pre_ping=True,
+                # The table is always schema-qualified; this is for the
+                # ``vector`` type and its operators, which live in the
+                # extension schema.
+                connect_args={"server_settings": {"search_path": self.search_path}},
             )
             _instrument_engine(self._engine)
         return self._engine
@@ -248,49 +312,52 @@ class PostgresVDB:
                 )
                 return cur.fetchone() is not None
 
-    def _ensure_schema(self) -> None:
-        """Create the target schema if it doesn't exist.
+    def _create_table(self) -> None:
+        """Create the collection's table and index in the tenant schema.
 
-        ``init_vectorstore_table`` creates the table (and the pgvector
-        extension) but not its containing schema, so it must exist first.
+        Only reached when table creation is enabled. The schema itself and the
+        ``vector`` extension are :mod:`auto_ontology.bootstrap`'s to create;
+        this only adds a table to a schema that already exists.
         """
+        vector_size = self.vector_size or embedding_dimensions()
         with psycopg.connect(self.connection_string) as conn:
-            with conn.cursor() as cur:
-                # `schema_name` is internal config (defaults to 'public');
-                # psycopg can't parameterise identifiers, so it's interpolated
-                # via the identifier-safe quote. Not user input.
-                cur.execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
-                        sql.Identifier(self.schema_name)
-                    )
-                )
+            for statement in vector_table_ddl(
+                self.schema_name, self.collection_name, vector_size
+            ):
+                conn.execute(statement)
             conn.commit()
+        logger.info(
+            "PostgresVDB: created %s.%s (%d dimensions)",
+            self.schema_name,
+            self.collection_name,
+            vector_size,
+        )
 
-    def _get_store(self) -> Optional[PGVectorStore]:
-        """Return the vector store, creating the table on first write.
+    def _get_store(self, *, create: bool = False) -> Optional[PGVectorStore]:
+        """Return the vector store, or ``None`` when its table does not exist.
 
-        If the table doesn't exist and ``vector_size`` is not provided (e.g.
-        on read paths), returns ``None`` so callers can short-circuit.
+        With *create* (the write path) a missing table is created -- but only
+        when ``AUTO_CREATE_TENANT_SCHEMAS`` allows it. Otherwise the table is
+        expected to be provisioned ahead of time, and a write against a missing
+        one raises :class:`VectorTableMissingError` rather than issuing DDL.
         """
         if self._store is not None:
             return self._store
 
-        engine = self._get_engine()
         if not self._table_exists():
-            self._ensure_schema()
-            engine.init_vectorstore_table(
-                table_name=self.collection_name,
-                vector_size=self.vector_size,
-                schema_name=self.schema_name,
-                metadata_columns=[
-                    Column(_DATABASE_METADATA_COLUMN, "VARCHAR(100)", nullable=True),
-                    Column(_LABEL_METADATA_COLUMN, "VARCHAR(100)", nullable=True),
-                ],
-            )
-            self._create_vector_index()
+            if not create:
+                return None
+            if not self.allow_create:
+                raise VectorTableMissingError(
+                    f"Vector table {self.schema_name}.{self.collection_name} does "
+                    "not exist and AUTO_CREATE_TENANT_SCHEMAS is off. Provision it "
+                    "with the DDL from `python -m auto_ontology.bootstrap "
+                    "--print-ddl`."
+                )
+            self._create_table()
 
         self._store = PGVectorStore.create_sync(
-            engine=engine,
+            engine=self._get_engine(),
             embedding_service=self.embeddings,
             table_name=self.collection_name,
             schema_name=self.schema_name,
@@ -298,66 +365,9 @@ class PostgresVDB:
         )
         return self._store
 
-    def _create_vector_index(self) -> None:
-        """Convert the embedding column to ``halfvec`` and index it with HNSW.
-
-        Without an index every similarity search is a sequential scan over the
-        whole collection -- measured at 175ms against 0.36ms indexed on 51,200
-        rows, and it degrades linearly from there.
-
-        **The column has to become ``halfvec`` for the index to be reachable**,
-        which is not obvious and is worth the ALTER. pgvector caps HNSW at 2000
-        dimensions for ``vector`` and the embedding model emits 2048, so the
-        only index that can be built over a ``vector(2048)`` column is one over
-        a cast expression -- and an expression index is matched *syntactically*,
-        so it serves ``embedding::halfvec(2048) <=> $1`` and not the plain
-        ``embedding <=> $1`` that ``PGVectorStore`` generates. Postgres then
-        silently plans a sequential scan and nothing reports it. Typing the
-        column ``halfvec`` instead lets a plain index serve the query the store
-        actually writes: the *parameter* is cast (``embedding <=> ($1)::halfvec``),
-        which costs nothing, rather than the indexed column.
-
-        The tradeoff is that stored vectors are float16 rather than float32.
-        Cosine ranking over 2048 dimensions tolerates that -- it is the same
-        approximation the index itself would apply -- but it is a real precision
-        change, not just an index.
-
-        Best-effort: a failure here costs latency, not correctness, so it is
-        logged and the store still works.
-        """
-        qualified = sql.Identifier(self.schema_name, self.collection_name)
-        index_name = sql.Identifier(f"ix_hnsw_{self.collection_name}_embedding")
-        try:
-            with psycopg.connect(self.connection_string) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        sql.SQL(
-                            "ALTER TABLE {table} "
-                            "ALTER COLUMN embedding TYPE halfvec({dim})"
-                        ).format(
-                            table=qualified,
-                            dim=sql.Literal(self.vector_size),
-                        )
-                    )
-                    cur.execute(
-                        sql.SQL(
-                            "CREATE INDEX IF NOT EXISTS {name} ON {table} "
-                            "USING hnsw (embedding halfvec_cosine_ops)"
-                        ).format(name=index_name, table=qualified)
-                    )
-                conn.commit()
-        except Exception:
-            logger.warning(
-                "PostgresVDB: could not build the HNSW index on %s.%s; "
-                "similarity search will fall back to a sequential scan",
-                self.schema_name,
-                self.collection_name,
-                exc_info=True,
-            )
-
     def create_index(self, **kwargs: Any) -> str:
-        """Ensure the pgvector extension and underlying table exist."""
-        self._get_store()
+        """Ensure the underlying table exists (see :meth:`_get_store`)."""
+        self._get_store(create=True)
         return self.collection_name
 
     # ------------------------------------------------------------------
@@ -405,8 +415,8 @@ class PostgresVDB:
             )
             return 0
 
-        store = self._get_store()
-        assert store is not None  # vector_size was provided
+        store = self._get_store(create=True)
+        assert store is not None  # create=True returns a store or raises
 
         inserted = 0
         for start in range(0, len(documents), batch_size):
@@ -534,39 +544,6 @@ class PostgresVDB:
             deleted,
             self.collection_name,
             node_id,
-        )
-        return deleted
-
-    def delete_by_conversation(self, database_name: str, conversation_id: str) -> int:
-        """Delete one transcript's rows in *database_name*; returns how many.
-
-        Narrower than :meth:`delete_by_database`, which would take every other
-        transcript sharing the database with it.
-        """
-        if not self._table_exists():
-            return 0
-        with psycopg.connect(self.connection_string) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    sql.SQL(
-                        """
-                        DELETE FROM {table}
-                        WHERE {database} = %s
-                          AND langchain_metadata ->> 'conversation_id' = %s
-                        """
-                    ).format(
-                        table=sql.Identifier(self.schema_name, self.collection_name),
-                        database=sql.Identifier(_DATABASE_METADATA_COLUMN),
-                    ),
-                    (database_name, conversation_id),
-                )
-                deleted = cur.rowcount
-        logger.info(
-            "PostgresVDB.delete_by_conversation: deleted %d rows from %s for %s/%s",
-            deleted,
-            self.collection_name,
-            database_name,
-            conversation_id,
         )
         return deleted
 

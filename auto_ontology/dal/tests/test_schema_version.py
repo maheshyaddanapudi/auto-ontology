@@ -33,14 +33,14 @@ def test_a_behind_database_is_not_current_and_says_both_revisions() -> None:
     state = sv.SchemaState(expected="new", applied="old")
     assert not state.current
     assert "old" in state.detail and "new" in state.detail
-    assert "alembic upgrade head" in state.detail
+    assert "auto_ontology.bootstrap" in state.detail
 
 
 def test_an_unmigrated_database_is_told_to_migrate() -> None:
     state = sv.SchemaState(expected="abc123", applied=None)
     assert not state.current
     assert "no alembic_version table" in state.detail
-    assert "alembic upgrade head" in state.detail
+    assert "auto_ontology.bootstrap" in state.detail
 
 
 def test_an_unreachable_database_is_not_told_to_migrate() -> None:
@@ -55,7 +55,7 @@ def test_an_unreachable_database_is_not_told_to_migrate() -> None:
     assert not state.current
     assert "could not read the applied revision" in state.detail
     assert "connection refused" in state.detail
-    assert "alembic upgrade head" not in state.detail
+    assert "auto_ontology.bootstrap" not in state.detail
 
 
 def test_unknown_expected_revision_is_not_treated_as_fine() -> None:
@@ -71,7 +71,7 @@ def test_require_current_schema_raises_with_an_actionable_message() -> None:
         sv._raise_for(state)
     message = str(excinfo.value)
     assert "Refusing to start" in message
-    assert "alembic upgrade head" in message
+    assert "auto_ontology.bootstrap" in message
 
 
 def test_missing_table_is_distinguished_from_other_failures() -> None:

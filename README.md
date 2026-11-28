@@ -6,516 +6,302 @@ SPDX-License-Identifier: Apache-2.0
 
 # Auto Ontology
 
-[![#1 on the BEAVER leaderboard](https://img.shields.io/badge/BEAVER_leaderboard-%231-76b900)](https://beaverbench.github.io/#leaderboard)
-[![#1 on the BIRD-Interact leaderboard](https://img.shields.io/badge/BIRD--Interact_leaderboard-%231-76b900)](https://bird-interact.github.io/)
+A multi-tenant ontology layer over PostgreSQL.
 
-Agents can retrieve documents and query databases, but reliability gates agentic analytics: a revenue metric answered faster is worth nothing if the number is wrong. Agents need context to answer accurately: what each business concept means, where it lives, how it connects, how to calculate it, where it comes from, and whether to trust it. An ontology holds that context: a shared, governed map from the concepts people ask about to the data behind them. NVIDIA Auto Ontology is an open library that builds that ontology automatically from enterprise metadata, reconciles definitions across systems, and exposes it to any agent harness through MCP, CLI, and API. It complements the semantic models customers already own, and [Apache Ossie](https://ossie.apache.org/) keeps it portable.
+For each tenant it reads a source schema, builds an ontology from it — business
+terms, the columns that hold them, how tables join, named calculations — and
+stores that ontology with its embeddings in pgvector. An agent that lives
+elsewhere reads the ontology over HTTP to ground its questions in the tenant's
+data.
 
-Auto Ontology leads on the [BIRD-Interact](https://bird-interact.github.io/) and [BEAVER](https://beaverbench.github.io/#leaderboard) benchmarks, which test the accuracy of text-to-SQL analytics question answering in interactive flows with ambiguous user inputs and on large-scale, messy databases.
+This repository is only that layer. It has no UI and no built-in answering
+agent, and it talks to model endpoints you host.
 
-It enables developers to:
-
-- **Discover:** generate enterprise ontologies from metadata; connect existing ontologies and semantic models; build AI-ready knowledge graphs.
-- **Ground:** give agents trusted business meaning for metrics, entities, and relationships; reconcile inconsistent definitions across systems.
-- **Validate:** test a draft with real questions before experts certify it; check generated queries against the catalog and the definitions retrieval surfaced; return the SQL and steps with every answer.
-- **Expose:** serve context to any agent harness through MCP, CLI, and API.
-- **Learn:** fold certified corrections and usage back into the ontology, so shared context improves with use.
-
-An ontology matters most when:
-
-- questions are varied, open-ended, and ambiguous;
-- data spans many disparate sources with overlapping or conflicting
-  definitions;
-- meanings must be reused and governed across runs, teams, and agents;
-- the model or its context budget can't hold the full documentation;
-- users ask in business terms and need routing to the right source and grain.
-
-With one well-modeled source and a fixed set of questions, direct SQL may be
-enough.
-
-## Quickstart
-
-This runs Auto Ontology with Docker Compose against Wide World Importers,
-Microsoft's sample sales database. You need Docker with Compose v2,
-[uv](https://docs.astral.sh/uv/), and an NVIDIA API key (`nvapi-...`) from
-[build.nvidia.com](https://build.nvidia.com).
-
-1. Clone the repository and create `.env`:
-
-   ```bash
-   git clone https://github.com/NVIDIA/auto-ontology.git && cd auto-ontology
-   cp .env.example .env
-   ```
-
-   Then set these values in `.env`:
-
-   ```dotenv
-   DEFAULT_MODELS_API_KEY=nvapi-...
-   AUTH_SECRET=<a long random string, e.g. from openssl rand -base64 32>
-   APP_URL=http://localhost:3000
-   POSTGRES_PASSWORD=<a new password>
-   CONNECTION_STRINGS=postgresql://postgres:<the same password>@postgres:5432/wideworldimporters
-   AUTO_ONTOLOGY_ADMIN_PASSWORD=<a new password>
-   PGADMIN_PASSWORD=<a new password>
-   ```
-
-   Compose publishes Postgres, pgAdmin, and the web app on the host, so replace
-   each default password before you start it. `.env.example` also sets an API
-   key per model role: replace each `nvapi-your-api-key-here` with your key, or
-   delete those lines so they fall back to `DEFAULT_MODELS_API_KEY`.
-
-2. Start Postgres and load the sample database. The seed script lives in
-   auto-ontology-eval; pass it the Postgres password you set:
-
-   ```bash
-   docker compose up -d --wait postgres
-   git clone https://github.com/NVIDIA/auto-ontology-eval.git ../auto-ontology-eval
-   (cd ../auto-ontology-eval && uv sync && cp .env.example .env && \
-     POSTGRES_PASSWORD='<the same password>' \
-     uv run python scripts/seed/seed_wwi.py --database-name wideworldimporters --drop)
-   ```
-
-3. Build and start the rest of the stack:
-
-   ```bash
-   docker compose up -d --build
-   ```
-
-4. Open <http://localhost:3000> and sign in with `AUTO_ONTOLOGY_ADMIN_EMAIL` and
-   `AUTO_ONTOLOGY_ADMIN_PASSWORD` from `.env`. Go to **Settings → Semantic
-   Compilation** and turn it on. Ingestion runs at startup; compilation starts
-   immediately and reports **Semantic compilation is ready** when it finishes.
-
-5. Ask a question in **Chat**:
-
-   > What was revenue for the USB food flash drive - sushi roll in Pennsylvania
-   > in June 2015?
-
-   The agent resolves *revenue*, *product*, and *state* to terms in the
-   ontology, follows their relationships to the joins it needs, and runs the
-   query. The answer comes back with its SQL and the steps that produced it,
-   so you can check the result against the source:
-
-   ```text
-   Answer:  Revenue for USB food flash drive - sushi roll in Pennsylvania in
-            June 2015 was $588.80, from 3 invoice lines.
-
-   SQL:     SELECT SUM(il.extendedprice) AS revenue, COUNT(*) AS invoice_lines
-            FROM sales.invoicelines il
-            JOIN sales.invoices i             ON il.invoiceid = i.invoiceid
-            JOIN warehouse.stockitems si      ON il.stockitemid = si.stockitemid
-            JOIN sales.customers c            ON i.customerid = c.customerid
-            JOIN application.cities ct        ON c.deliverycityid = ct.cityid
-            JOIN application.stateprovinces sp ON ct.stateprovinceid = sp.stateprovinceid
-            WHERE si.stockitemname = 'USB food flash drive - sushi roll'
-              AND sp.stateprovincename = 'Pennsylvania'
-              AND i.invoicedate >= '2015-06-01' AND i.invoicedate < '2015-07-01'
-
-   Steps:   Resolved terms: Invoice Line (revenue), Stock Item, State Province, Invoice
-            Joined: invoice line -> invoice -> customer -> city -> state province
-            Validated the filter values against the data, then executed
-   ```
-
-6. Ask something the data can't answer. Wide World Importers has no
-   advertising data, so a question about ad spend has nothing to resolve
-   against. An agent connected through [MCP](#mcp-server) checks answerability
-   first and asks you to clarify:
-
-   ```text
-   You:    What was return on ad spend for the sushi roll flash drive in June 2015?
-   Agent:  check_answerable -> coverage 0.5; no term covers "ad spend"
-   Agent:  I can find revenue for that product, but this data has no
-           advertising spend, so I can't compute return on ad spend. Do you
-           want June 2015 revenue instead, or is ad spend tracked in another
-           source I should connect?
-   ```
-
-If the UI loads without its left navigation after a restart, the browser is
-holding a stale session cookie. Clear site data for `localhost:3000` and sign in
-again. For other setup failures, see the
-[setup skill's troubleshooting guide](./skills/nvidia-ontology-setup/references/troubleshooting.md).
+- **One source type:** PostgreSQL.
+- **One store:** PostgreSQL 17 with pgvector.
+- **Tenant isolation by schema:** each tenant's source tables and its ontology
+  live in schemas named after the tenant code (`dacco`, `greenco`).
+- **Models:** any OpenAI-compatible chat and embedding endpoints.
 
 ## How it works
 
-Auto Ontology works in two stages: it generates an ontology that people
-certify, and the agent answers questions from it.
-
-The ontology answers six questions, each with its own element:
-
-| Question                 | Element       | In Auto Ontology                                                                                                 |
-| ------------------------ | ------------- | ---------------------------------------------------------------------------------------------------------------- |
-| What does it mean?       | Concept       | A term, such as *Customer* or *Invoice Line*, with a description and synonyms                                    |
-| Where is it?             | Mapping       | Column attributes tie each term to the tables and columns that hold it                                           |
-| What's connected?        | Relationship  | Joins between tables, including bridge tables: declared keys, plus inferred links confirmed against the data     |
-| How do I calculate it?   | Metric        | SQL attributes: reviewed SQL under a term, such as a margin, reused so answers compute each measure the same way |
-| Where does it come from? | Lineage       | Each term and attribute links to its source tables and columns, and each answer returns its SQL                  |
-| Should I use it?         | Certification | Experts certify names, descriptions, and attributes, and certified elements are marked as reviewed               |
-
-**Generate:** the ingestion service builds a first draft from the source
-databases, and people refine it. Semantic compilation starts once you turn it
-on in **Settings → Semantic Compilation**.
-
-- **Catalog ingest:** read tables, columns, keys, views, and query history; tag
-  PII if you turn on PII detection; embed tables and columns in pgvector.
-- **Per table:** profile values with SQL. A model finds foreign key candidates
-  and junction tables, writes column descriptions, and names the terms.
-- **Across tables:** group copies of a schema into term families, and link
-  foreign keys to the terms they reference, keeping an inferred link only when
-  the data confirms it. A model attaches foreign key columns left unlinked,
-  suggests SQL attributes from query history and for bridge tables, and
-  describes each column attribute.
-- **Output:** the ontology in Postgres with embeddings in pgvector, which you
-  can import or export as Ossie YAML.
-- **Certify:** test the draft with real questions in Chat, or with
-  `check_answerable` and `ask_question` over MCP. Refine terms, descriptions,
-  and SQL attributes in the UI or through the API, and certify them once
-  they're correct. Edits are re-embedded right away, and the next compilation
-  keeps them, except which semantic foreign key each join uses, which every
-  compilation re-selects.
-
-The [Generate tool flow](./docs/architecture.md#generate-an-ontology) shows
-which steps call a model and which are SQL or rules.
-
-The result is a semantic graph you can explore in the UI. In this example, one
-compilation of Wide World Importers produced 31 terms; selecting **Order** shows
-its description, related terms, mapped columns, and SQL attributes:
-
-<p>
-<img src="./docs/assets/ontology-graph.png" alt="Semantic graph of the Wide World Importers ontology, with the Order term selected" width="800">
-</p>
-
-**Answer:** the reasoning model answers each question in a loop, choosing one
-tool at a time:
-
-- **`retrieve`:** search the semantic layer by meaning and by name for business
-  concepts, column meanings, and named calculations. Results come back as
-  tables and columns with their descriptions and stored values, definitions
-  with their SQL, and join paths. The model searches again whenever something
-  is missing.
-- **`run_sql`:** look at stored values or test a draft. Before the query runs,
-  table and column names are checked against the catalog, and tables against
-  what `retrieve` showed.
-- **`submit`:** give the final query and an explanation. The query is checked
-  and run, and an error goes back to the model to fix. A question about the
-  data itself, such as which tables exist or what a term means, is answered in
-  words: `retrieve` looks it up with `purpose=information`, and `submit` returns
-  the answer without SQL.
-- **Result:** the answer comes back with its SQL and the steps it took, and a
-  chart in Chat.
-
-No tool calls a language model except `predict`, which answers predictive
-questions when `KUMO_RFM_API_URL` is set; see [Predictions](#predictions). If
-the model reaches its tool-call limit without an accepted query, the agent
-reports that the question can't be answered from this data. The
-[Answer tool flow](./docs/architecture.md#answer-a-question) shows the loop,
-its tools, and its limits.
-
-In Chat, each answer shows its SQL, and you can view the rows, download them as
-CSV, or read them as a chart:
-
-<p>
-<img src="./docs/assets/qa-example.png" alt="Chat answering which products drive the most revenue and highest customer count, with the generated SQL and a revenue chart" width="550">
-</p>
-
-Auto Ontology is compatible with [Apache Ossie](https://ossie.apache.org/), the
-open standard for exchanging semantic models. Ossie includes a
-[converter for Auto Ontology](https://github.com/apache/ossie-converters/tree/main/nvidia),
-which Auto Ontology uses to import and export model definitions as Ossie YAML.
-Use **Settings → Import / Export**, or `POST /api/model/import` and
-`POST /api/model/export`.
-
-The services behind both stages, and how clients reach them:
-
 ```mermaid
 flowchart LR
-  subgraph clients["Clients"]
+  agent["Your agent"]
+  subgraph svc["Auto Ontology service (FastAPI, :3001)"]
     direction TB
-    ui["Browser: web UI"]
-    rest["Scripts: REST API with API tokens"]
-    mcpc["MCP clients: Cursor, Claude Desktop, agents"]
+    api["/api/tenants/{tenant}/..."]
+    pipe["Pipeline: ingest, then compile"]
   end
-  mcp["MCP server: read-only tools (FastMCP, port 3003)"]
-  fe["Web app, auth, API gateway (Next.js, port 3000)"]
-  subgraph private["Private network"]
+  subgraph src["Source database (read)"]
     direction TB
-    be["Backend: text-to-SQL agent, catalog and ontology APIs (FastAPI, port 3001)"]
-    ing["Ingestion and semantic compilation (FastAPI, port 3002)"]
-    pg[("Postgres + pgvector: app data, catalog, ontology, embeddings")]
+    s1[("schema dacco")]
+    s2[("schema greenco")]
   end
-  src[("Source databases: 10 connectors")]
-  models["Model endpoints: NVIDIA NIM or OpenAI-compatible (reasoning, non-reasoning, embed, rerank)"]
-  vault["Vault (optional): connection credentials"]
-  kumo["KumoRFM (optional): predictions"]
-  ui --> fe
-  rest --> fe
-  mcpc --> mcp
-  mcp -- "public API" --> fe
-  fe --> be
-  fe -- "users, sessions, settings" --> pg
-  be -- "trigger ingest and compile" --> ing
-  be --> pg
-  ing --> pg
-  be -- "run SQL" --> src
-  ing -- "read schema, sample values" --> src
-  be --> models
-  ing --> models
-  be -.-> vault
-  ing -.-> vault
-  be -.-> kumo
+  subgraph store["Ontology database (pg17 + pgvector)"]
+    direction TB
+    o1[("schema dacco: catalog, semantic layer, vectors")]
+    o2[("schema greenco: catalog, semantic layer, vectors")]
+  end
+  models["Model endpoints: chat + embeddings (OpenAI-compatible)"]
+  agent --> api
+  api --> store
+  pipe -- "tables, columns, keys, samples" --> src
+  pipe --> store
+  pipe --> models
+  api -- "embed the query" --> models
 ```
 
-| Component           | Technology                        | Role                                                                                 | Port |
-| ------------------- | --------------------------------- | ------------------------------------------------------------------------------------ | ---- |
-| Frontend            | Next.js, Better Auth, Prisma      | Web UI for chat, catalog, analytics, and settings; auth and RBAC; public API gateway | 3000 |
-| Backend             | FastAPI (Python 3.12+), LangChain | Text-to-SQL agent, catalog, ontology APIs                                            | 3001 |
-| Ingestion service   | FastAPI (Python 3.12+)            | Ingestion and semantic compilation                                                   | 3002 |
-| MCP server          | FastMCP                           | Read-only agent tools over the public API                                            | 3003 |
-| Postgres + pgvector | PostgreSQL 17                     | Catalog, ontology, app data, vector store                                            | 5432 |
-| HashiCorp Vault     | Optional                          | Connection credential storage                                                        | n/a  |
+A pipeline run for a tenant has two steps:
 
-Browser and API clients go through the web app on port 3000, and MCP clients
-through the MCP server on port 3003, which calls the same public API. Keep
-ports 3001 and 3002 on a private network: FastAPI trusts the user identity the
-frontend forwards in the `x-auto-ontology-user-id` header, and the ingestion
-service's endpoints (ingest, delete, reset, compile) have no authentication of
-their own.
+| Step | What it does | Calls |
+| --- | --- | --- |
+| **Ingest** | Reads the tenant's source schema — tables, columns, primary and foreign keys, views — writes the catalog to the tenant's ontology schema, and embeds each table and column. | Embedding model |
+| **Compile** | Builds the semantic layer over the catalog: a term per table with a description and synonyms, a column attribute per column, semantic foreign keys (declared ones, plus inferred ones confirmed against the data), and SQL attributes. Each node is embedded as it is written. | Chat model, embedding model |
 
-Full pipeline detail, with tool-flow diagrams for generating an ontology and
-answering a question: [docs/architecture.md](./docs/architecture.md).
+Compilation only processes tables that do not have a term yet, so re-running it
+keeps what is already there.
 
-## Use it from your agent
+What a tenant's ontology schema holds:
 
-### MCP server
+| Element | Tables | Meaning |
+| --- | --- | --- |
+| Catalog | `catalog_database`, `catalog_schema`, `catalog_table`, `catalog_column`, `column__foreign_key` | The source schema as ingested |
+| Term | `term`, `table__term` | A business concept and the table that represents it |
+| Column attribute | `column_attribute`, `column__has_attribute` | A term's property, mapped to a physical column |
+| Semantic foreign key | `column__semantic_fk` | How terms connect; the join paths |
+| SQL attribute | `sql_attribute`, `sql_attribute__sql` | A named calculation, as reviewed SQL |
+| Vectors | `data_objects_layer`, `semantic_layer` | pgvector tables: one row per catalog node, one per semantic node |
 
-The [MCP](https://modelcontextprotocol.io) server gives any MCP client read-only
-tools over the ontology. Each user signs in through Auto Ontology, and every
-call runs with that user's permissions.
+## Tenants
 
-| Job           | Tools                                                         |
-| ------------- | ------------------------------------------------------------- |
-| Readiness     | `check_readiness`: can this deployment answer anything at all |
-| Terms         | `search_terms`, `get_term`, `get_term_columns`, `get_term_sql_attributes`, `get_sql_attribute`, `describe_table` |
-| Answerability | `check_answerable`: does the ontology cover this question     |
-| Questions     | `ask_question`: the answer, the SQL, and the rows             |
+Tenants are configured in the environment. A tenant code is case-insensitive
+(`Dacco` and `dacco` are one tenant) and is also the default name of both of its
+schemas.
 
-Run the server against your deployment:
+```dotenv
+TENANTS=dacco,greenco
+
+# Shared defaults
+SOURCE_DATABASE_URL=postgresql://reader:...@source-host:5432/source
+ONTOLOGY_DATABASE_URL=postgresql://writer:...@vector-host:5432/ontology
+```
+
+Any tenant can be pointed somewhere else — its own database, or a schema not
+named after its code:
+
+| Variable | Default |
+| --- | --- |
+| `TENANT_<CODE>_SOURCE_DATABASE_URL` | `SOURCE_DATABASE_URL` |
+| `TENANT_<CODE>_ONTOLOGY_DATABASE_URL` | `ONTOLOGY_DATABASE_URL`, else built from `POSTGRES_*` |
+| `TENANT_<CODE>_SOURCE_SCHEMA` | the tenant code |
+| `TENANT_<CODE>_ONTOLOGY_SCHEMA` | the tenant code |
+| `TENANT_<CODE>_TABLE_ALLOW_REGEX` / `_TABLE_DENY_REGEX` | none: ingest every table in the source schema |
+
+Isolation does not depend on a tenant filter in each query. Every connection to
+a tenant's store has `search_path` pinned to that tenant's schema, the table
+definitions carry no schema of their own, and each tenant's vector tables are
+separate tables in its schema. A tenant's source connector only introspects its
+source schema.
+
+Two configurations are refused at startup: a tenant whose source and ontology
+resolve to the same schema of the same database, and two tenants sharing one
+ontology schema.
+
+### Schema and table creation
+
+By default the service creates what a tenant's store needs, on startup and
+before a pipeline run: the schema, the `vector` and `pg_trgm` extensions, the
+catalog and semantic tables (Alembic migrations, one history per tenant
+schema), and the two pgvector tables.
+
+Set **`AUTO_CREATE_TENANT_SCHEMAS=false`** where each tenant's database is
+provisioned ahead of time. The service then issues no DDL at all. It verifies
+each tenant's schema instead, and reports a tenant whose schema is missing or
+from another build as not ready (`GET /api/health`, `GET
+/api/tenants/{tenant}/status`) while it keeps serving the others.
+
+To build a tenant's database by hand, print the exact SQL and run it as whoever
+owns the database:
 
 ```bash
-AUTO_ONTOLOGY_API_URL=http://localhost:3000 \
-  uvx --from "git+https://github.com/NVIDIA/auto-ontology.git#subdirectory=mcp" auto-ontology-mcp
+uv run python -m auto_ontology.bootstrap --print-ddl --tenant dacco > dacco.sql
+uv run python -m auto_ontology.bootstrap --check      # verify, create nothing
 ```
 
-Cursor (`~/.cursor/mcp.json`):
+The vector tables are created with `EMBED_DIMENSIONS` columns; a prebuilt table
+keeps whatever width it was built with, which must match the embedding model.
 
-```json
-{
-  "mcpServers": {
-    "auto-ontology": { "url": "http://localhost:3003/mcp" }
-  }
-}
-```
+## Quickstart
 
-Claude Desktop (`claude_desktop_config.json`), bridged with
-[`mcp-remote`](https://www.npmjs.com/package/mcp-remote):
+This brings up the two demo tenants, `dacco` (an industrial equipment
+distributor) and `greenco` (a renewable energy operator), on synthetic data.
+You need [uv](https://docs.astral.sh/uv/) and Docker with Compose v2.
 
-```json
-{
-  "mcpServers": {
-    "auto-ontology": {
-      "command": "npx",
-      "args": ["mcp-remote", "http://localhost:3003/mcp"]
-    }
-  }
-}
-```
+1. Configure and start Postgres:
 
-Restart the client after editing its config, then sign in when it prompts.
-Sign-in, configuration, and troubleshooting are in [docs/mcp.md](./docs/mcp.md).
+   ```bash
+   cp .env.example .env        # then set POSTGRES_PASSWORD and the two URLs to match
+   docker compose up -d --wait postgres
+   uv sync
+   ```
 
-### Agent skills
+2. Seed the source schemas — 10 business tables per tenant:
 
-Three skills teach a coding agent to work with Auto Ontology. Start at
-[AGENTS.md](./AGENTS.md).
+   ```bash
+   uv run python -m dev_tools.seed.source
+   ```
 
-| Skill                                                                | Covers                                               |
-| -------------------------------------------------------------------- | ---------------------------------------------------- |
-| [`nvidia-ontology-setup`](./skills/nvidia-ontology-setup/)           | Install, connect sources, compile, prove readiness   |
-| [`nvidia-ontology-management`](./skills/nvidia-ontology-management/) | Inspect, model, certify, import/export, and publish  |
-| [`nvidia-ontology-query`](./skills/nvidia-ontology-query/)           | Ask questions and validate the SQL, rows, and answer |
+3. Provision each tenant's ontology schema:
 
-### REST API
+   ```bash
+   uv run python -m auto_ontology.bootstrap
+   ```
 
-Ask a question with `POST /api/chat/completions` on the web app's origin. Mint
-an API token under the user menu → **API Tokens**. The response is a
-server-sent event stream: a `result` event carries the answer, and
-`data: [DONE]` ends the stream.
+4. Build the ontology. With your model endpoints set in `.env`
+   (`DEFAULT_MODELS_*`, `EMBED_*`), run the real pipeline:
+
+   ```bash
+   uv run python -m auto_ontology.pipeline
+   ```
+
+   Without model endpoints, use the local stand-ins instead: a lexical mock for
+   embeddings, and a hand-written semantic layer in place of compilation.
+
+   ```bash
+   EMBED_DIMENSIONS=1024 uv run python -m dev_tools.mock_embeddings &   # :8089
+   export EMBED_ENDPOINT=http://localhost:8089/v1 EMBED_MODEL=mock-hash-embedding
+   uv run python -m auto_ontology.pipeline --no-compile   # real ingestion
+   uv run python -m dev_tools.seed.ontology               # synthetic terms and metrics
+   ```
+
+   The mock embeds by shared words, not by meaning, and
+   `dev_tools.seed.ontology` replaces a tenant's semantic layer. Both are for
+   development only.
+
+5. Start the service and read the ontology:
+
+   ```bash
+   uv run python -m auto_ontology.server
+
+   curl -s localhost:3001/api/tenants/dacco/status
+   curl -s 'localhost:3001/api/tenants/dacco/terms?limit=5'
+   curl -s -X POST localhost:3001/api/tenants/dacco/search \
+     -H 'Content-Type: application/json' \
+     -d '{"query": "revenue after discounts", "limit": 5}'
+   ```
+
+   The same search against `greenco` returns only GreenCo's nodes.
+
+To run the service in a container instead, `docker compose up -d --build`; the
+image's entrypoint also takes `pipeline` and `bootstrap` (with their
+arguments) in place of the default `server`.
+
+## API
+
+Interactive docs are served at `/api/docs`, and the spec at
+`/api/openapi.json`. Everything that touches data is under
+`/api/tenants/{tenant}`; an unknown tenant is a 404.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/health/live` | Liveness; checks nothing |
+| `GET /api/health` | Readiness of every tenant's store; 503 if any is not ready |
+| `GET /api/tenants` | Configured tenants and their pipeline state |
+| `GET /api/tenants/{t}/status` | Readiness, pipeline state, and counts of what the ontology holds |
+| `POST /api/tenants/{t}/pipeline/run` | Start a run in the background. Body: `{"ingest": true, "compile": true}`. 409 if one is running |
+| `POST /api/tenants/{t}/pipeline/stop` | Stop the running compilation at the next table |
+| `POST /api/tenants/{t}/semantic/reset` | Delete the semantic layer and its vectors; keeps the catalog |
+| `GET /api/tenants/{t}/tables` | Ingested tables |
+| `GET /api/tenants/{t}/tables/{id}` | A table: columns, foreign keys, joins, its term |
+| `GET /api/tenants/{t}/terms` | The glossary, paged (`search`, `skip`, `limit`) |
+| `GET /api/tenants/{t}/terms/{id}` | A term: its tables, column attributes, SQL attributes, related terms |
+| `GET /api/tenants/{t}/terms/{id}/path/{other}` | The join route between two terms |
+| `GET /api/tenants/{t}/sql-attributes` | Every SQL attribute with its SQL |
+| `GET /api/tenants/{t}/sql-attributes/{id}` | One SQL attribute |
+| `POST /api/tenants/{t}/search` | Search by meaning (pgvector) and by name |
+
+`POST .../search` takes `query`, `limit`, `layers` (`semantic`, `data`),
+`labels` (for example `["Term", "SqlAttribute"]`) and `include_name_matches`.
+It returns `hits`, nearest first with a `distance`, and `name_matches`,
+substring matches on names, descriptions and term synonyms.
+
+Set `AUTO_ONTOLOGY_API_KEY` to require that value in an `x-api-key` header on
+every tenant route. Without it there is no authentication, so keep the service
+on a private network.
+
+## Models
+
+The service calls OpenAI-compatible endpoints and has no built-in ones. Each
+role reads `<ROLE>_ENDPOINT`, `<ROLE>_MODEL` and `<ROLE>_API_KEY`, falling back
+to `DEFAULT_MODELS_<FIELD>`; leave a key empty for an endpoint that needs none.
+
+| Role | Used for | Required |
+| --- | --- | --- |
+| `REASONING` | Every LLM step of compilation | For compilation |
+| `NON_REASONING` | Lighter calls; falls back to `REASONING` | No |
+| `EMBED` | Embedding catalog and semantic nodes, and search queries | Yes |
+| `RERANK` | Choosing the owning term of a bridge-table metric | No |
+
+Settings that matter with self-hosted models:
+
+- `EMBED_DIMENSIONS` — the embedding width, used when a vector table is created.
+- `EMBED_QUERY_PREFIX`, `EMBED_PASSAGE_PREFIX` — for asymmetric embedding
+  models that expect a prefix.
+- `LLM_STRUCTURED_OUTPUT_METHOD` — `json_schema` (default), `function_calling`
+  or `json_mode`, for a server that supports only one.
+- `LLM_SEND_TEMPERATURE=false` — for a model that rejects a temperature.
+
+Model endpoints are read when the process starts.
+
+Every other setting is documented in [`.env.example`](./.env.example).
+
+## Running the pipeline
+
+- **On demand:** `POST /api/tenants/{tenant}/pipeline/run`, or the CLI
+  (`uv run python -m auto_ontology.pipeline --tenant dacco`).
+- **At startup and on a timer:** `PIPELINE_RUN_ON_STARTUP=true` and
+  `PIPELINE_INTERVAL_HOURS=24`. Both are off by default.
+- **Without a language model:** `SEMANTIC_COMPILATION_ENABLED=false`, or
+  `--no-compile`, ingests and embeds the catalog only.
+
+Tenants run independently, and a tenant never has two runs at once. Run state
+is held in memory by one service process, so run a single replica, or trigger
+runs from the CLI in a job.
+
+Query history is not ingested unless `INGEST_QUERY_HISTORY=true`.
+`pg_stat_activity` shows the statements of every session in a database, so with
+tenants sharing a source database one tenant's ingest would otherwise read
+another's query text.
+
+## Development
 
 ```bash
-curl -N http://localhost:3000/api/chat/completions \
-  -H "x-api-key: $AUTO_ONTOLOGY_API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"question": "How many orders shipped last week?"}'
+uv run ruff check auto_ontology alembic dev_tools conftest.py
+uv run ruff format --check auto_ontology alembic dev_tools conftest.py
+POSTGRES_USER=... POSTGRES_PASSWORD=... uv run pytest auto_ontology dev_tools -q
 ```
 
-```python
-import json
-import os
+The suite needs a Postgres with pgvector it can create databases on; without
+`POSTGRES_USER` the database-backed tests skip. It runs as its own tenant,
+`pytest_tenant`, and touches no other schema. See
+[CONTRIBUTING.md](./CONTRIBUTING.md).
 
-import requests
-
-response = requests.post(
-    "http://localhost:3000/api/chat/completions",
-    headers={"x-api-key": os.environ["AUTO_ONTOLOGY_API_TOKEN"]},
-    json={"question": "How many orders shipped last week?"},
-    stream=True,
-    timeout=900,
-)
-response.raise_for_status()
-
-for line in response.iter_lines(decode_unicode=True):
-    if not line or not line.startswith("data:"):
-        continue
-    payload = line.removeprefix("data:").strip()
-    if payload == "[DONE]":
-        break
-    event = json.loads(payload)
-    if event["type"] == "result":
-        print(event["answer"]["response"])
-        print(event["answer"]["sql_code"])
-    elif event["type"] == "error":
-        raise RuntimeError(event["message"])
-```
-
-Event types, multi-turn conversations, and the gateway trust boundary are in
-[docs/conversation-api.md](./docs/conversation-api.md). Every other operation is
-in the [OpenAPI spec](./docs/openapi/auto-ontology-api.json).
-
-## Connectors, models, and predictions
-
-### Sources
-
-Auto Ontology connects to eleven engines:
-
-- PostgreSQL
-- MySQL
-- Databricks
-- Snowflake
-- ClickHouse
-- Trino
-- Google BigQuery
-- Apache Kyuubi
-- HeavyDB
-- DuckDB
-- SQLite
-
-Add connections under **Settings → Connections**, or list them in
-`CONNECTION_STRINGS`. DuckDB and SQLite are connection-string only. See
-[docs/connections.md](./docs/connections.md) for URL schemes, scoping, and
-credential storage.
-
-### Models
-
-Auto Ontology uses four model roles. With an `nvapi-` key, each defaults to an
-NVIDIA NIM on [build.nvidia.com](https://build.nvidia.com):
-
-| Role            | Default model                           | What it does                                                                                                             |
-| --------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `REASONING`     | `nvidia/nemotron-3.5-lightning-30b-a3b` | Runs the answering agent and `check_answerable`, builds the ontology, and detects PII                                    |
-| `NON_REASONING` | `nvidia/nemotron-3.5-lightning-30b-a3b` | Rewrites follow-up questions, plans charts, writes PQL for predictions, and runs the quick steps of interactive analysis |
-| `EMBED`         | `nvidia/nemotron-3.5-embed-1b`          | Indexes tables, columns, terms, and SQL attributes in pgvector, and matches each question to them                        |
-| `RERANK`        | `nvidia/nemotron-3.5-rerank-8b`         | Picks the term that owns each bridge-table SQL attribute during compilation; not used to answer questions                |
-
-To use self-hosted NIM or any OpenAI-compatible endpoint, set
-`<ROLE>_ENDPOINT`, `<ROLE>_API_KEY`, and `<ROLE>_MODEL`. Any field you leave
-unset falls back to `DEFAULT_MODELS_<FIELD>`, so the simplest setup fills in
-`DEFAULT_MODELS_*` and overrides only what differs; `*_API_KEY` also falls back
-to the legacy `NVIDIA_API_KEY`. Use models
-that support structured output, and keep the embedding model the same for
-ingestion and queries. [`.env.example`](./.env.example) documents every
-variable.
-
-### Predictions
-
-Set `KUMO_RFM_API_URL` (and `KUMO_RFM_API_KEY` if your endpoint requires
-one) and the agent routes predictive questions to KumoRFM.
-KumoRFM is a hosted service: to answer, the agent uploads the connected tables
-to it, capped by `KUMO_MAX_TABLES` (20 by default) and
-`KUMO_MAX_ROWS_PER_TABLE` (unlimited unless set). Review what that sends, and
-complete your organization's data review, before you enable it.
-
-## Benchmarks
-
-To run a text-to-SQL benchmark such as BIRD, refer to
-[auto-ontology-eval](https://github.com/NVIDIA/auto-ontology-eval), which
-scores the same model with and without the ontology on
-[NeMo Gym](https://github.com/NVIDIA-NeMo/Gym).
-
-## Contributing
-
-We welcome contributions: bug fixes, connectors, documentation, and examples.
-Please read the
-[Contributing Guidelines](https://github.com/NVIDIA/auto-ontology/blob/main/CONTRIBUTING.md)
-before submitting pull requests.
-
-To integrate an agent platform, application, or storage provider with
-Auto Ontology,
-[open an integration request](https://github.com/NVIDIA/auto-ontology/issues/new?template=integration.yml).
-
-## Reference
-
-| Topic                                   | Doc                                                  |
-| --------------------------------------- | ---------------------------------------------------- |
-| Kubernetes deployment with Helm         | [DEPLOYMENT.md](./DEPLOYMENT.md)                     |
-| Architecture and pipeline steps         | [docs/architecture.md](./docs/architecture.md)       |
-| Connections, scoping, and Vault         | [docs/connections.md](./docs/connections.md)         |
-| Authentication, SSO, and API tokens     | [docs/authentication.md](./docs/authentication.md)   |
-| Conversation API                        | [docs/conversation-api.md](./docs/conversation-api.md) |
-| MCP server                              | [docs/mcp.md](./docs/mcp.md)                         |
-| REST API                                | [docs/openapi/auto-ontology-api.json](./docs/openapi/auto-ontology-api.json) |
+| Path | What it is |
+| --- | --- |
+| `auto_ontology/tenancy.py` | Tenant configuration and the current-tenant context |
+| `auto_ontology/bootstrap.py` | Provisioning and verifying tenant schemas |
+| `auto_ontology/pipeline/` | Ingest, run tracking, the pipeline runner and its CLI |
+| `auto_ontology/server/` | The FastAPI app and its routes |
+| `auto_ontology/connectors/` | The PostgreSQL source connector |
+| `auto_ontology/catalog/` | Source introspection and the catalog write |
+| `auto_ontology/semantic/` | Semantic compilation |
+| `auto_ontology/dal/` | The store: table definitions, pooled engines, queries |
+| `auto_ontology/vdb/` | pgvector tables |
+| `alembic/` | The per-tenant schema migrations |
+| `dev_tools/` | Synthetic source data, a synthetic ontology, a mock embedding server |
 
 ## License
 
-Auto Ontology is licensed under the [Apache License, Version 2.0](./LICENSE).
-SPDX identifier: `Apache-2.0`.
-
-Each NVIDIA-authored source file in this repository carries an SPDX header
-of the form:
-
-```text
-SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
-All rights reserved.
-SPDX-License-Identifier: Apache-2.0
-```
-
-Third-party open-source components used by Auto Ontology are enumerated, with their
-upstream licenses and project URLs, in
-[`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md). Components added by the
-container images are listed separately in
-[`CONTAINER_THIRD_PARTY_NOTICES.md`](./CONTAINER_THIRD_PARTY_NOTICES.md).
-
-## Notice and Disclaimer
-
-NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or
-interacts with external materials. Those retrieved materials are not
-distributed with this software and are governed solely by separate terms,
-conditions and licenses. You are solely responsible for finding, reviewing and
-complying with all applicable terms, conditions, and licenses, and for
-verifying the security, integrity and suitability of any retrieved materials
-for your specific use case. This software is provided "AS IS", without warranty
-of any kind. The author makes no representations or warranties regarding any
-retrieved materials, and assumes no liability for any losses, damages,
-liabilities or legal consequences from your use or inability to use this
-software or any retrieved materials. Use this software and the retrieved
-materials at your own risk.
-
-External materials Auto Ontology interacts with at run time:
-
-- Model endpoints you configure, by default the NVIDIA API catalog
-  (`integrate.api.nvidia.com`, `ai.api.nvidia.com`), under each provider's and
-  model's terms.
-- The KumoRFM service, only when `KUMO_RFM_API_URL` is set, under Kumo's terms.
-- Your source databases, under your agreements for those systems.
-
-## Security
-
-Report security vulnerabilities as described in [SECURITY.md](./SECURITY.md).
+Apache-2.0. See [LICENSE](./LICENSE) and
+[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

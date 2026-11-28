@@ -30,6 +30,7 @@ from pathlib import Path
 from sqlalchemy import text
 
 from auto_ontology.dal.session import get_engine
+from auto_ontology.tenancy import current_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ logger = logging.getLogger(__name__)
 #: a source checkout has the same shape, so one path serves both.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-_UPGRADE_COMMAND = "uv run alembic upgrade head"
+_UPGRADE_COMMAND = "uv run python -m auto_ontology.bootstrap"
 
 
 @dataclass(frozen=True)
@@ -121,8 +122,12 @@ def applied_revision() -> tuple[str | None, str | None]:
     """
     try:
         with get_engine().connect() as connection:
+            # Qualified, unlike every other statement: `search_path` also
+            # carries the extension schema, and a stray `alembic_version` there
+            # must not vouch for a tenant schema that was never migrated.
+            schema = current_tenant().schema
             revision = connection.execute(
-                text("SELECT version_num FROM public.alembic_version")
+                text(f'SELECT version_num FROM "{schema}".alembic_version')
             ).scalar()
         return revision, None
     except Exception as exc:

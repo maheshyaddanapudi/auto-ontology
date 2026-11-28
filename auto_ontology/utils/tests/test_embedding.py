@@ -89,8 +89,16 @@ def endpoint(
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _plain_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test from the default: no prefixes, no extra body fields."""
+    for name in ("EMBED_SEND_INPUT_TYPE", "EMBED_QUERY_PREFIX", "EMBED_PASSAGE_PREFIX"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.mark.parametrize("input_type", ["passage", "query"])
-def test_the_request_carries_the_nvidia_fields(endpoint, input_type: str) -> None:
+def test_the_default_request_is_plain_openai(endpoint, input_type: str) -> None:
+    """An internally hosted OpenAI-compatible server gets no vendor fields."""
     seen = endpoint(_ok)
 
     vectors = embed_texts(["  orders  "], _params(), input_type)
@@ -103,43 +111,37 @@ def test_the_request_carries_the_nvidia_fields(endpoint, input_type: str) -> Non
         "model": "nvidia/embed",
         "input": ["orders"],
         "encoding_format": "float",
-        "input_type": input_type,
-        "truncate": "END",
-        "modality": "text",
     }
 
 
 @pytest.mark.parametrize("input_type", ["passage", "query"])
-def test_a_model_that_ignores_input_type_gets_it_as_a_text_prefix(
-    endpoint, input_type: str
+def test_input_type_fields_are_sent_when_asked_for(
+    endpoint, monkeypatch: pytest.MonkeyPatch, input_type: str
 ) -> None:
+    monkeypatch.setenv("EMBED_SEND_INPUT_TYPE", "true")
     seen = endpoint(_ok)
 
-    embed_texts(
-        ["  orders  "],
-        _params(model_name="nvidia/nvidia/nemotron-3.5-embed-1b-nvfp4"),
-        input_type,
-    )
-
-    body = json.loads(seen[0].content)
-    assert body["input"] == [f"{input_type}: orders"]
-    assert body["input_type"] == input_type
-
-
-def test_the_hosted_nemotron_3_5_model_gets_input_type_without_a_prefix(
-    endpoint: Callable[[Handler], list[httpx.Request]],
-) -> None:
-    seen = endpoint(_ok)
-
-    embed_texts(
-        ["  orders  "],
-        _params(model_name="nvidia/nemotron-3.5-embed-1b"),
-        "query",
-    )
+    embed_texts(["  orders  "], _params(), input_type)
 
     body = json.loads(seen[0].content)
     assert body["input"] == ["orders"]
-    assert body["input_type"] == "query"
+    assert body["input_type"] == input_type
+    assert body["truncate"] == "END"
+    assert body["modality"] == "text"
+
+
+def test_the_configured_prefix_is_prepended_per_input_type(
+    endpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EMBED_QUERY_PREFIX", "query: ")
+    monkeypatch.setenv("EMBED_PASSAGE_PREFIX", "passage: ")
+    seen = endpoint(_ok)
+
+    embed_texts(["  orders  "], _params(), "query")
+    embed_texts(["  orders  "], _params(), "passage")
+
+    assert json.loads(seen[0].content)["input"] == ["query: orders"]
+    assert json.loads(seen[1].content)["input"] == ["passage: orders"]
 
 
 @pytest.mark.parametrize(

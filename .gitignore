@@ -6,20 +6,12 @@
 .venv/
 **/__pycache__/
 
-# Build artefacts (e.g. auto-ontology-mcp wheels from `uv build`)
+# Build artefacts
 dist/
 *.egg-info/
 
-
-# dependencies
-node_modules
-
-# pnpm
-.pnpm-store/
-
 # testing
-/coverage
-auto_ontology/tests/test_postgres_connector.py
+.pytest_cache/
 
 # misc
 .DS_Store
@@ -27,16 +19,9 @@ auto_ontology/tests/test_postgres_connector.py
 *.p8
 *.pub
 
-# debug
-npm-debug.log*
-
 # local env files
 .env*.local
 .env
-
-# DuckDB database files
-*.duckdb
-*.duckdb.wal
 
 
 .env.docker

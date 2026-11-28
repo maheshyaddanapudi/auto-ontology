@@ -4,14 +4,11 @@
 
 """Catalog introspection tests for the Postgres connector.
 
-Runs against the Pagila fixture, which is the only fixture that has a
-partitioned table and a materialized view — the two relation kinds this
-connector used to drop silently. Skipped when no fixture database is reachable.
-
-Set up with::
-
-    docker compose up -d postgres
-    uv run --no-sync python -m dev_tools.fixtures.seed_fixtures
+Runs against a scratch database built by the ``pagila`` fixture below: a small
+film-rental schema with a partitioned table and a materialized view — the two
+relation kinds this connector used to drop silently — plus an enum, an array
+column and foreign keys that cross schemas. Skipped when ``POSTGRES_USER`` is
+not set.
 """
 
 from __future__ import annotations
@@ -28,6 +25,14 @@ from psycopg.rows import tuple_row
 from auto_ontology.catalog.constants import TableTypes
 from auto_ontology.connectors.postgres import PostgresDatabase, _fetch_frame
 from auto_ontology.connectors.registry import create_connector
+
+
+def _admin_dsn(database: str) -> str:
+    host = os.environ.get("POSTGRES_HOST", "localhost")
+    port = os.environ.get("POSTGRES_PORT", "5432")
+    user = os.environ["POSTGRES_USER"]
+    password = os.environ["POSTGRES_PASSWORD"]
+    return f"postgresql://{user}:{password}@{host}:{port}/{database}"
 
 
 def test_fetch_frame_preserves_duplicate_column_values() -> None:
@@ -90,23 +95,136 @@ def test_fetch_frame_keeps_column_names_on_empty_result() -> None:
     assert list(result.columns) == ["id", "name"]
 
 
+_PAGILA_DDL = """
+CREATE TYPE mpaa_rating AS ENUM ('G', 'PG', 'PG-13', 'R', 'NC-17');
+CREATE TABLE category (category_id integer PRIMARY KEY, name text NOT NULL);
+CREATE TABLE film (
+    film_id          integer PRIMARY KEY,
+    title            text NOT NULL,
+    description      text,
+    rating           mpaa_rating,
+    special_features text[],
+    category_id      integer REFERENCES category (category_id)
+);
+CREATE TABLE actor (actor_id serial PRIMARY KEY, first_name text NOT NULL);
+INSERT INTO actor (first_name) VALUES ('Penelope'), ('Nick');
+CREATE TABLE payment (
+    payment_id   integer NOT NULL,
+    amount       numeric(5, 2) NOT NULL,
+    payment_date timestamptz NOT NULL
+) PARTITION BY RANGE (payment_date);
+CREATE TABLE payment_p2022_01 PARTITION OF payment
+    FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');
+CREATE TABLE payment_p2022_02 PARTITION OF payment
+    FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');
+CREATE VIEW film_list AS SELECT film_id, title FROM film;
+CREATE MATERIALIZED VIEW rental_by_category AS
+    SELECT c.name AS category, count(f.film_id) AS films
+    FROM category c LEFT JOIN film f ON f.category_id = c.category_id
+    GROUP BY c.name;
+CREATE SCHEMA analytics;
+CREATE TABLE analytics.film_performance (
+    film_id integer REFERENCES public.film (film_id),
+    views   integer
+);
+CREATE TABLE analytics.category_rollup (
+    rollup_id        integer PRIMARY KEY,
+    category_id      integer REFERENCES public.category (category_id),
+    parent_rollup_id integer REFERENCES analytics.category_rollup (rollup_id)
+);
+"""
+
+
 @pytest.fixture(scope="module")
-def pagila():
+def pagila_db() -> Iterator[str]:
+    """The name of a scratch database holding the schema above."""
     if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set; run dev_tools.fixtures.seed_fixtures first")
-    host = os.environ.get("POSTGRES_HOST", "localhost")
-    port = os.environ.get("POSTGRES_PORT", "5432")
-    user = os.environ["POSTGRES_USER"]
-    password = os.environ["POSTGRES_PASSWORD"]
+        pytest.skip("POSTGRES_* not set")
+    name = f"pagila_{uuid.uuid4().hex[:8]}"
     try:
-        connector = create_connector(
-            f"postgresql://{user}:{password}@{host}:{port}/pagila"
-        )
-        connector.get_tables()
-    except Exception as exc:  # noqa: BLE001 — any failure means "no fixture DB"
-        pytest.skip(f"pagila not reachable: {exc}")
+        admin = psycopg.connect(_admin_dsn("postgres"), autocommit=True)
+    except Exception as exc:  # noqa: BLE001 — any failure means "no database"
+        pytest.skip(f"postgres not reachable: {exc}")
+    with admin:
+        try:
+            admin.execute(f'CREATE DATABASE "{name}"')
+            with psycopg.connect(_admin_dsn(name), autocommit=True) as scratch:
+                scratch.execute(_PAGILA_DDL)
+            yield name
+        finally:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+@pytest.fixture(scope="module")
+def pagila(pagila_db: str) -> Iterator[PostgresDatabase]:
+    connector = create_connector(_admin_dsn(pagila_db))
     yield connector
     connector.close()
+
+
+# ----------------------------------------------------------------------------
+# The schema allowlist: what confines a tenant's catalog to its own schema.
+# ----------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def analytics_only(pagila_db: str) -> Iterator[PostgresDatabase]:
+    connector = create_connector(_admin_dsn(pagila_db), schemas=["analytics"])
+    yield connector
+    connector.close()
+
+
+def test_the_allowlist_limits_every_introspection_query(
+    analytics_only: PostgresDatabase,
+) -> None:
+    """Tables, columns, keys and views all stop at the allowed schema."""
+    assert set(analytics_only.get_tables().table_schema) == {"analytics"}
+    assert set(analytics_only.get_columns().table_schema) == {"analytics"}
+    assert set(analytics_only.get_pks().table_schema) == {"analytics"}
+    assert set(analytics_only.get_fks().table_schema) == {"analytics"}
+    assert analytics_only.get_views().empty, "film_list lives in public"
+
+
+def test_the_allowlist_keeps_a_foreign_key_that_points_outside_it(
+    analytics_only: PostgresDatabase,
+) -> None:
+    """The key is the allowed table's; only its target is elsewhere.
+
+    It is reported, and dropped later by the catalog write when the referenced
+    table turns out not to be catalogued.
+    """
+    fks = analytics_only.get_fks()
+    assert "public" in set(fks.referenced_schema)
+
+
+def test_no_allowlist_means_every_user_schema(pagila: PostgresDatabase) -> None:
+    assert pagila.schemas is None
+    assert set(pagila.get_tables().table_schema) == {"public", "analytics"}
+
+
+def test_a_schema_that_does_not_exist_yields_an_empty_catalog(pagila_db: str) -> None:
+    with create_connector(_admin_dsn(pagila_db), schemas=["nowhere"]) as connector:
+        assert connector.get_tables().empty
+        assert connector.get_columns().empty
+
+
+def test_query_history_is_off_unless_enabled(
+    pagila: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``pg_stat_activity`` spans every schema of the database, so it is opt-in."""
+    monkeypatch.delenv("INGEST_QUERY_HISTORY", raising=False)
+    history = pagila.get_queries()
+    assert history.empty
+    assert list(history.columns) == ["end_time", "query_text"]
+
+
+def test_query_history_leaves_out_this_services_own_sessions(
+    pagila: PostgresDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INGEST_QUERY_HISTORY", "true")
+    pagila.get_tables()  # an introspection statement of our own
+    history = pagila.get_queries()
+    assert not history.query_text.str.contains("pg_class", regex=False).any()
 
 
 @pytest.fixture(scope="module")
@@ -271,14 +389,6 @@ CREATE TABLE s.picks (
     FOREIGN KEY (pick_warehouse, pick_bin) REFERENCES w.bins (warehouse_id, bin_no)
 );
 """
-
-
-def _admin_dsn(database: str) -> str:
-    host = os.environ.get("POSTGRES_HOST", "localhost")
-    port = os.environ.get("POSTGRES_PORT", "5432")
-    user = os.environ["POSTGRES_USER"]
-    password = os.environ["POSTGRES_PASSWORD"]
-    return f"postgresql://{user}:{password}@{host}:{port}/{database}"
 
 
 @pytest.fixture(scope="module")

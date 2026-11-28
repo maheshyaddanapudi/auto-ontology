@@ -22,33 +22,6 @@
     "store_attribute_descriptions": "(descriptions: 'dict[str, str]') -> 'int'",
     "update_column_attribute": "(attr_id: 'str', term_id: 'str', *, name: 'str | None' = None, description: 'str | None' = None, certified: 'bool | None' = None, modified_by: 'str | None' = None, touch: 'bool' = False) -> 'dict[str, Any] | None'"
   },
-  "candidates": {
-    "expand_info": "(ids_and_labels: 'list | None') -> 'dict'"
-  },
-  "connections": {
-    "clear_connection": "(*, database_name: 'str') -> 'None'",
-    "insert_connection": "(*, connection: 'str', database_name: 'str') -> 'dict[str, Any]'",
-    "list_connections": "() -> 'list[dict[str, Any]]'",
-    "verify_connectivity": "() -> 'None'"
-  },
-  "custom_analyses": {
-    "CustomAnalysisNameConflict": "class(Exception)",
-    "CustomAnalysisSqlConflict": "class(Exception)",
-    "CustomAnalysisSqlError": "class(SqlParseError)",
-    "count_custom_analyses": "(zone_ids: 'list[str] | None' = None, *, search: 'str | None' = None) -> 'int'",
-    "custom_analysis_exists": "(database_name: 'str | None' = None) -> 'bool'",
-    "delete_custom_analysis_node": "(analysis_id: 'str') -> 'None'",
-    "detach_existing_sql_edges": "(analysis_id: 'str') -> 'None'",
-    "embed_custom_analyses": "(embed_params: \"'EmbedParams'\", vdb: \"'PostgresVDB'\", analysis_id: 'str | None' = None, database_name: 'str | None' = None) -> 'None'",
-    "fetch_custom_analyses": "() -> 'list[dict[str, str]]'",
-    "fetch_custom_analyses_with_sql": "(analysis_ids: 'list[str]') -> 'list[dict[str, str]]'",
-    "fetch_database_name_for_analysis": "(analysis_id: 'str') -> 'str | None'",
-    "fetch_tables_from_custom_analyses": "(analysis_ids: 'list[str]') -> 'list[dict[str, Any]]'",
-    "find_analysis_by_name": "(name: 'str', exclude_id: 'str | None') -> 'dict[str, str] | None'",
-    "find_analysis_by_sql": "(sql: 'str', exclude_id: 'str | None') -> 'dict[str, str] | None'",
-    "get_custom_analysis_by_id": "(analysis_id: 'str') -> 'str | None'",
-    "list_custom_analyses": "(zone_ids: 'list[str] | None' = None, *, search: 'str | None' = None, skip: 'int' = 0, limit: 'int | None' = None) -> 'list[dict[str, Any]]'"
-  },
   "datasources": {
     "apply_metadata_batch": "(database_name: 'str', table_rows: 'list[dict]', column_rows: 'list[dict]') -> 'None'",
     "clear_column_values": "(table_id: 'str', column_names: 'Sequence[str]') -> 'None'",
@@ -88,49 +61,6 @@
     "store_column_sample_values": "(table_id: 'str', samples: 'dict[str, list]') -> 'None'",
     "store_column_uniqueness": "(table_id: 'str', uniqueness: 'dict[str, bool]') -> 'None'"
   },
-  "exploration": {
-    "fetch_column_attribute_exploration_details": "(attr_id: 'str', zone_ids: 'list[str] | None' = None, *, skip: 'int' = 0, limit: 'int | None' = None) -> 'dict[str, Any]'",
-    "fetch_column_exploration_details": "(column_id: 'str', zone_ids: 'list[str] | None' = None) -> 'dict[str, Any]'",
-    "fetch_data_exploration_edges": "(zone_ids: 'list[str] | None' = None, data_ids_by_zone: 'dict[str, set[str]] | None' = None) -> 'list[dict[str, Any]]'",
-    "fetch_data_exploration_graph": "(zone_ids: 'list[str] | None' = None, limit: 'int' = 500, database_id: 'str | None' = None) -> 'dict[str, list[dict[str, Any]]]'",
-    "fetch_exploration_related_nodes": "(node_id: 'str', layer: 'str', zone_ids: 'list[str] | None' = None, *, skip: 'int' = 0, limit: 'int | None' = None) -> 'dict[str, Any]'",
-    "fetch_semantic_exploration_graph": "(zone_ids: 'list[str] | None' = None, limit: 'int' = 500, database_id: 'str | None' = None) -> 'dict[str, list[dict[str, Any]]]'",
-    "fetch_semantic_link_path": "(source_term_id: 'str', target_term_id: 'str', zone_ids: 'list[str] | None' = None) -> 'dict[str, Any]'",
-    "fetch_sql_attribute_exploration_details": "(attr_id: 'str', zone_ids: 'list[str] | None' = None) -> 'dict[str, Any]'",
-    "fetch_sql_exploration_details": "(sql_id: 'str', zone_ids: 'list[str] | None' = None) -> 'dict[str, Any]'",
-    "fetch_table_exploration_details": "(table_id: 'str', zone_ids: 'list[str] | None' = None, *, skip: 'int' = 0, limit: 'int | None' = None) -> 'dict[str, Any]'",
-    "fetch_table_zones_map": "(zone_ids: 'list[str] | None' = None, data_ids_by_zone: 'dict[str, set[str]] | None' = None, table_ids: 'list[str] | None' = None) -> 'dict[str, list[dict[str, Any]]]'",
-    "fetch_term_exploration_details": "(term_id: 'str', zone_ids: 'list[str] | None' = None, *, skip: 'int' = 0, limit: 'int | None' = None) -> 'dict[str, Any]'"
-  },
-  "groups": {
-    "GroupNameTaken": "class(ValueError)",
-    "UnknownGroupMembers": "class(ValueError)",
-    "create_group": "(*, name: 'str', description: 'str | None', color: 'str', role: 'str', user_ids: 'list[str]') -> 'dict[str, Any]'",
-    "delete_group": "(group_id: 'str') -> 'bool'",
-    "get_account": "(user_id: 'str') -> 'dict[str, Any] | None'",
-    "get_group": "(group_id: 'str') -> 'dict[str, Any] | None'",
-    "groups_for_user": "(user_id: 'str') -> 'list[dict[str, Any]]'",
-    "list_groups": "() -> 'list[dict[str, Any]]'",
-    "list_users_and_groups": "() -> 'dict[str, Any]'",
-    "update_group": "(*, group_id: 'str', updates: 'dict[str, Any]', user_ids: 'list[str] | None') -> 'dict[str, Any] | None'"
-  },
-  "model_interchange": {
-    "ModelImportValidationError": "class(ModelInterchangeError)",
-    "ModelInterchangeError": "class(Exception)",
-    "UnknownDatabaseIdsError": "class(ModelInterchangeError)",
-    "apply_import_model": "(document: 'AutoOntologyModelDocument', *, replace: 'bool', embed_buffer: 'ImportEmbedBuffer | None' = None) -> 'dict[str, Any]'",
-    "assemble_export_document": "(rows: 'dict[str, Any]', *, dialect_by_db_name: 'dict[str, str]', sql_column_resolver: 'Any') -> 'AutoOntologyModelDocument'",
-    "fetch_export_rows": "(database_ids: 'list[str]') -> 'dict[str, Any]'",
-    "make_cached_sql_column_resolver": "() -> 'Callable[[str, str | None], list[str]]'",
-    "resolve_sql_column_ids": "(sql: 'str', database_name: 'str | None') -> 'list[str]'",
-    "validate_database_ids": "(database_ids: 'list[str]') -> 'None'"
-  },
-  "owners": {
-    "EditSubject": "class(object)",
-    "assign_owner": "(table, entity_id: 'str', owner_id: 'str | None') -> 'None'",
-    "current_owner": "(table, entity_id: 'str') -> 'str | None'",
-    "edit_subject": "(entity_id: 'str') -> 'EditSubject | None'"
-  },
   "pii": {
     "clear_values_of_pii_columns": "(column_ids: 'list[str] | None' = None) -> 'int'",
     "fetch_attributes_of_pii_columns": "(column_ids: 'list[str] | None' = None) -> 'list[dict[str, Any]]'",
@@ -141,35 +71,13 @@
     "untag_attributes_of_column": "(column_id: 'str', tag_id: 'str') -> 'None'",
     "untag_attributes_of_columns_being_deleted": "(column_ids: 'list[str]') -> 'None'"
   },
-  "pql_analyses": {
-    "PqlAnalysisNameConflict": "class(Exception)",
-    "PqlAnalysisPqlConflict": "class(Exception)",
-    "count_pql_analyses": "(*, search: 'str | None' = None) -> 'int'",
-    "delete_pql_analysis_node": "(analysis_id: 'str') -> 'None'",
-    "embed_pql_analyses": "(embed_params: \"'EmbedParams'\", vdb: \"'PostgresVDB'\", analysis_id: 'str | None' = None, database_name: 'str | None' = None) -> 'None'",
-    "fetch_pql_analyses_by_ids": "(analysis_ids: 'list[str]') -> 'dict[str, dict[str, str]]'",
-    "find_pql_analysis_by_name": "(name: 'str', exclude_id: 'str | None') -> 'dict[str, str] | None'",
-    "find_pql_analysis_by_pql": "(pql: 'str', exclude_id: 'str | None') -> 'dict[str, str] | None'",
-    "get_pql_analysis_by_id": "(analysis_id: 'str') -> 'str | None'",
-    "list_pql_analyses": "(*, search: 'str | None' = None, skip: 'int' = 0, limit: 'int | None' = None) -> 'list[dict[str, Any]]'",
-    "upsert_pql_analysis_node": "(analysis_id: 'str', name: 'str', description: 'str', pql: 'str') -> 'None'"
-  },
   "reset": {
     "ResetResult": "class(object)",
     "delete_all_data": "(database_name: 'str | None' = None) -> 'ResetResult'",
     "delete_data_layer": "(database_name: 'str | None' = None) -> 'int'",
     "delete_semantic_layer": "(database_name: 'str | None' = None) -> 'int'"
   },
-  "rules": {
-    "count_rules": "(*, search: 'str | None' = None) -> 'int'",
-    "create_rule": "(*, name: 'str', search_term: 'str', text_match_option: 'str', filters: 'dict[str, Any]', tags: 'list[str]', created_by: 'str') -> 'str'",
-    "delete_rule": "(rule_id: 'str', *, keep_tags: 'bool' = False) -> 'bool'",
-    "list_rules": "(*, search: 'str | None' = None, skip: 'int' = 0, limit: 'int | None' = None) -> 'list[dict[str, Any]]'",
-    "update_rule": "(*, rule_id: 'str', name: 'str', modified_by: 'str | None' = None) -> 'dict[str, Any] | None'"
-  },
-  "schema": {
-    "GroupRole": "class(StrEnum)"
-  },
+  "schema": {},
   "schema_version": {
     "SchemaOutOfDateError": "class(RuntimeError)",
     "SchemaState": "class(object)",
@@ -192,8 +100,9 @@
   "session": {
     "StoreConn": "class(object)",
     "dispose_engine": "() -> 'None'",
-    "get_engine": "() -> 'Engine'",
-    "sqlalchemy_url": "() -> 'str'",
+    "get_engine": "(tenant: 'Tenant | None' = None) -> 'Engine'",
+    "search_path": "(tenant: 'Tenant | None' = None) -> 'str'",
+    "sqlalchemy_url": "(tenant: 'Tenant | None' = None) -> 'str'",
     "store": "() -> 'StoreConn'",
     "write_transaction": "() -> 'Iterator[None]'"
   },
@@ -293,6 +202,7 @@
     "create_zone": "(*, name: 'str', description: 'str | None', color: 'str', item_ids: 'list[str]') -> 'dict[str, Any]'",
     "delete_zone": "(zone_id: 'str') -> 'bool'",
     "fetch_table_zones_map": "(zone_ids: 'list[str] | None' = None, data_ids_by_zone: 'dict[str, set[str]] | None' = None, table_ids: 'list[str] | None' = None) -> 'dict[str, list[dict[str, Any]]]'",
+    "format_zone": "(row: 'dict', *, items: 'list[dict] | list[str] | None' = None, enabled: 'bool | None' = None) -> 'dict'",
     "get_zone_by_id": "(zone_id: 'str') -> 'dict[str, Any] | None'",
     "list_zones": "() -> 'list[dict[str, Any]]'",
     "set_zone_enabled": "(zone_id: 'str', enabled: 'bool') -> 'dict[str, Any] | None'",

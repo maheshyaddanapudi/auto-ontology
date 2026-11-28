@@ -22,7 +22,6 @@ class Labels:
     #: One question/answer pair from a chat transcript. Singular because it is
     #: the label on a *row*, as TABLE is -- the row is a turn, not a whole
     #: conversation. See :data:`auto_ontology.dal.schema.conversation`.
-    CONVERSATION = "Conversation"
 
     LIST_OF_ALL = [
         DB,

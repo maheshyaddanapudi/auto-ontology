@@ -21,29 +21,11 @@
 **/.ruff_cache
 **/.mypy_cache
 
-# Node / Next.js (built separately)
-**/node_modules
-**/.next
-**/.turbo
-**/coverage
-**/out
-**/build
-**/.pnpm-store
-# The frontend image is built from its own context.
-frontend
-
 # Local env files (never bake secrets into images)
 .env
 .env.*
 **/.env
 **/.env.*
-
-# Local data
-**/*.duckdb
-**/*.duckdb.wal
-
-# Helm / k8s artefacts
-helm/
 
 # Misc
 docker-compose*.yml
@@ -51,6 +33,8 @@ README.md
 SECURITY.md
 *.md
 !THIRD_PARTY_NOTICES.md
-!CONTAINER_THIRD_PARTY_NOTICES.md
 !auto_ontology/**/*.md
 dev_tools/
+deploy/
+conftest.py
+**/tests/

@@ -11,8 +11,9 @@ import random
 import threading
 import time
 import weakref
-from typing import Iterator, Type, TypeVar
+from typing import Any, Iterator, Type, TypeVar
 
+import openai
 import requests as _requests
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
@@ -198,7 +199,7 @@ class _TimeoutSession(_requests.Session):
 T = TypeVar("T", bound=BaseModel)
 
 # Main (reasoning) model triplet. Each field falls back to DEFAULT_MODELS_<field>
-# (and the API key additionally to the legacy NVIDIA_API_KEY) when unset.
+# when unset.
 _BASE_URL = resolve("REASONING", "ENDPOINT")
 _MODEL_NAME = resolve("REASONING", "MODEL")
 _API_KEY = resolve("REASONING", "API_KEY")
@@ -211,6 +212,11 @@ _NON_REASONING_MODEL_NAME = resolve("NON_REASONING", "MODEL")
 _NON_REASONING_API_KEY = resolve("NON_REASONING", "API_KEY")
 
 
+#: Placeholder sent to an endpoint that needs no key: the client library
+#: refuses to start without one.
+_NO_KEY = "not-needed"
+
+
 def _build_client(
     *,
     model: str,
@@ -219,39 +225,36 @@ def _build_client(
     temperature: float,
     max_tokens: int,
 ) -> BaseChatModel:
-    """Build a chat client for the given model/endpoint.
+    """Build a chat client for an OpenAI-compatible endpoint.
 
-    OpenAI-family models (``openai/``, ``azure/``, ``aws/`` prefixes) go through
-    ``ChatOpenAI``, which supports structured output. Everything else uses
-    ``ChatNVIDIA``.
+    Every model goes through ``ChatOpenAI``: the endpoints this service is
+    deployed against are internally hosted and speak the OpenAI chat API.
     """
-    if model.startswith(("openai/", "azure/", "aws/")):
-        from langchain_openai import ChatOpenAI
-
-        return ChatOpenAI(
-            model=model,
-            api_key=api_key,
-            base_url=base_url,
-            # temperature omitted: gpt-5.x/o-series reject any explicit value and
-            # only allow the server default (1). Unset => langchain sends no
-            # temperature field, so the provider default applies.
-            # temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=LLM_INVOKE_TIMEOUT_S,
-            max_retries=0,
+    if not base_url or not model:
+        raise EnvironmentError(
+            "No chat model configured: set REASONING_ENDPOINT and REASONING_MODEL "
+            "(or DEFAULT_MODELS_ENDPOINT and DEFAULT_MODELS_MODEL)."
         )
+    from langchain_openai import ChatOpenAI
 
-    from langchain_nvidia_ai_endpoints import ChatNVIDIA
-
-    client = ChatNVIDIA(
-        model=model,
-        api_key=api_key,
-        base_url=base_url,
-        temperature=temperature,
-        max_tokens=max_tokens,
-    )
-    client._client.get_session_fn = lambda: _TimeoutSession(LLM_INVOKE_TIMEOUT_S)
-    return client
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "api_key": api_key or _NO_KEY,
+        "base_url": base_url,
+        "max_tokens": max_tokens,
+        "timeout": LLM_INVOKE_TIMEOUT_S,
+        "max_retries": 0,
+    }
+    # Some hosted models reject any explicit temperature and only allow the
+    # server default; LLM_SEND_TEMPERATURE=false leaves the field out.
+    if os.environ.get("LLM_SEND_TEMPERATURE", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        kwargs["temperature"] = temperature
+    return ChatOpenAI(**kwargs)
 
 
 def get_llm_client(
@@ -267,9 +270,6 @@ def get_llm_client(
     model : str | None
         Override the default ``REASONING_MODEL`` env var for this client.
     """
-    if not _API_KEY:
-        raise EnvironmentError("REASONING_API_KEY is not set")
-
     return _build_client(
         model=model or _MODEL_NAME,
         api_key=_API_KEY,
@@ -296,9 +296,6 @@ def get_non_reasoning_llm_client(
     model : str | None
         Override the default ``NON_REASONING_MODEL`` env var for this client.
     """
-    if not _NON_REASONING_API_KEY:
-        raise EnvironmentError("NON_REASONING_API_KEY is not set")
-
     client = _build_client(
         model=model or _NON_REASONING_MODEL_NAME,
         api_key=_NON_REASONING_API_KEY,
@@ -474,6 +471,14 @@ def _structured_output_kwargs(llm: BaseChatModel) -> dict:
     """
     if _is_claude(llm):
         return {"method": "function_calling", "tool_choice": None}
+    # An internally hosted model may support only one of the structured-output
+    # routes (a guided-decoding server takes json_schema; a gateway may only
+    # pass tools through). LLM_STRUCTURED_OUTPUT_METHOD pins the route:
+    # json_schema, function_calling or json_mode. Unset keeps langchain's
+    # default for the client.
+    method = os.environ.get("LLM_STRUCTURED_OUTPUT_METHOD", "").strip().lower()
+    if method:
+        return {"method": method}
     return {}
 
 
@@ -513,7 +518,7 @@ def _safe_invoke_text(llm: BaseChatModel, prompt: str) -> str:
                 response = llm.invoke(messages)
             content = getattr(response, "content", response)
             return content if isinstance(content, str) else str(content)
-        except _requests.exceptions.ReadTimeout:
+        except (_requests.exceptions.ReadTimeout, openai.APITimeoutError):
             logger.error(
                 "LLM invoke timed out after %ds on attempt %d/%d",
                 LLM_INVOKE_TIMEOUT_S,
@@ -604,7 +609,7 @@ def safe_invoke_with_structured_output(
             model_llm = llm.with_structured_output(schema, **structured_kwargs)
             with _inflight_guard():
                 result = model_llm.invoke(_system_messages_first(llm, current_messages))
-        except _requests.exceptions.ReadTimeout:
+        except (_requests.exceptions.ReadTimeout, openai.APITimeoutError):
             logger.error(
                 "LLM invoke timed out after %ds on attempt %d/%d for %s",
                 LLM_INVOKE_TIMEOUT_S,

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ---------------------------------------------------------------------------
-# Auto Ontology FastAPI backend image
+# Auto Ontology service image
 # ---------------------------------------------------------------------------
 # Build:
 #
@@ -12,6 +12,8 @@
 # Run:
 #
 #   docker run --rm -p 3001:3001 --env-file .env auto-ontology:latest
+#   docker run --rm --env-file .env auto-ontology:latest pipeline --tenant dacco
+#   docker run --rm --env-file .env auto-ontology:latest bootstrap --print-ddl
 #
 # ---------------------------------------------------------------------------
 
@@ -61,7 +63,6 @@ WORKDIR /app
 
 # Copy lock + project metadata first to maximise layer caching.
 COPY pyproject.toml uv.lock .python-version ./
-COPY vendor/ vendor/
 
 # Resolve and install the dependency closure into /opt/venv.
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -95,41 +96,41 @@ COPY --from=builder /opt/python /opt/python
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=auto_ontology:auto_ontology auto_ontology/ ./auto_ontology/
 COPY --chown=auto_ontology:auto_ontology pyproject.toml ./
-# Fail the image build if the generated permission resource is absent or invalid.
-RUN python -c "from auto_ontology.server.users.permissions import permissions_for_role; assert 'group:read' in permissions_for_role('admin')"
-# Schema migrations for the `public` schema, run by the `migrate` mode below.
+# The per-tenant schema migrations, applied by `auto_ontology.bootstrap`.
 COPY --chown=auto_ontology:auto_ontology alembic/ ./alembic/
 COPY --chown=auto_ontology:auto_ontology alembic.ini ./
 
-# Dispatcher entrypoint: selects between the FastAPI server, the ingestion
-# service, and the one-shot schema migration based on the first arg.
-# Defaults to auto_ontology.server.
+# Dispatcher entrypoint: selects between the service, a one-shot pipeline
+# run and tenant provisioning based on the first arg; the rest are passed
+# through. Defaults to the service.
 COPY --chmod=0755 <<'EOF' /usr/local/bin/entrypoint.sh
 #!/bin/sh
 set -e
 mode="${1:-server}"
+[ "$#" -gt 0 ] && shift
 case "$mode" in
   server)
+    # The service: per-tenant pipeline control and ontology reads on $PORT.
     exec python -m auto_ontology.server
     ;;
-  ingestion_service)
-    exec python -m auto_ontology.ingestion_service
+  pipeline)
+    # One-shot: ingest and compile, e.g. `pipeline --tenant dacco`.
+    exec python -m auto_ontology.pipeline "$@"
     ;;
-  migrate)
-    # Owns `public` only. Prisma owns `frontend` and migrates separately;
-    # the two are independent and may run in either order.
-    exec alembic upgrade head
+  bootstrap)
+    # Provision or verify tenant schemas, e.g. `bootstrap --print-ddl`.
+    exec python -m auto_ontology.bootstrap "$@"
     ;;
   *)
     echo "Unknown mode: $mode" >&2
-    echo "Usage: docker run <image> [server|ingestion_service|migrate]" >&2
+    echo "Usage: docker run <image> [server|pipeline|bootstrap] [args...]" >&2
     exit 2
     ;;
 esac
 EOF
 
-# License and attribution files (OSRB): see CONTAINER_THIRD_PARTY_NOTICES.md.
-COPY LICENSE THIRD_PARTY_NOTICES.md CONTAINER_THIRD_PARTY_NOTICES.md OPEN_SOURCE_NOTICE /licenses/
+# License and attribution files.
+COPY LICENSE THIRD_PARTY_NOTICES.md OPEN_SOURCE_NOTICE /licenses/
 
 USER auto_ontology
 
@@ -138,15 +139,13 @@ EXPOSE 3001
 # `/api/health/live`, not `/api/health`. The latter is the *readiness* probe:
 # it queries Postgres and returns 503 when the database is unreachable. Docker
 # has no notion of readiness -- HEALTHCHECK produces one binary container state
-# -- so pointing it there makes a database blip mark this container unhealthy,
-# and anything gating on `condition: service_healthy` (the frontend, in
-# docker-compose.yml) then refuses to start behind a backend that is running
-# perfectly well.
+# -- so pointing it there makes a database blip, or one tenant whose schema
+# is not provisioned yet, mark this container unhealthy while it is serving
+# every other tenant perfectly well.
 #
 # Restarting this process cannot fix an unreachable database, which is the whole
-# reason the health router splits the two and the Helm chart points its
-# livenessProbe at /api/health/live and only its readinessProbe at /api/health.
-# Readiness stays available on /api/health for the things that can act on it.
+# reason the two are split. Readiness stays available on /api/health for the
+# things that can act on it.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{__import__(\"os\").environ.get(\"PORT\",\"3001\")}/api/health/live', timeout=3).status == 200 else 1)"
 

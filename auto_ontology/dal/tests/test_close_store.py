@@ -19,18 +19,21 @@ from auto_ontology.dal import close_store
 from auto_ontology.dal import session as pg_session
 
 
-def test_disposes_the_engine(monkeypatch) -> None:
-    engine = MagicMock()
-    monkeypatch.setattr(pg_session, "_engine", engine)
+def test_disposes_every_tenant_engine(monkeypatch) -> None:
+    first, second = MagicMock(), MagicMock()
+    monkeypatch.setattr(
+        pg_session, "_engines", {("url-a", "a"): first, ("url-b", "b"): second}
+    )
 
     close_store()
 
-    engine.dispose.assert_called_once_with()
-    assert pg_session._engine is None
+    first.dispose.assert_called_once_with()
+    second.dispose.assert_called_once_with()
+    assert pg_session._engines == {}
 
 
 def test_is_idempotent(monkeypatch) -> None:
     """Lifespan teardown can run on a process that never opened a connection."""
-    monkeypatch.setattr(pg_session, "_engine", None)
+    monkeypatch.setattr(pg_session, "_engines", {})
     close_store()
     close_store()
