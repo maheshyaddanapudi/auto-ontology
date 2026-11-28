@@ -6,7 +6,8 @@
 
 One FastAPI app. It runs the ingest-and-compile pipeline for each tenant and
 serves the resulting ontology to the agent that consumes it. Every data route
-is scoped to a tenant by its path (``/api/tenants/{tenant}/...``).
+is scoped to a tenant by its path: ``/api/tenants/{tenant}/...`` over REST, and
+``/mcp/{tenant}`` over MCP for agents.
 
 Usage::
 
@@ -32,6 +33,7 @@ load_env()
 from auto_ontology.bootstrap import TenantReadiness, ensure_tenant  # noqa: E402
 from auto_ontology.infra.feature_flags import read_flag  # noqa: E402
 from auto_ontology.pipeline.runner import PipelineManager  # noqa: E402
+from auto_ontology.server.mcp import MOUNT_PATH, create_mcp_app  # noqa: E402
 from auto_ontology.server.routes import router  # noqa: E402
 from auto_ontology.tenancy import (  # noqa: E402
     NoTenantError,
@@ -98,7 +100,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         else None
     )
     try:
-        yield
+        mcp_app = getattr(app.state, "mcp_app", None)
+        if mcp_app is None:
+            yield
+        else:
+            # A mounted app's lifespan is not run for it; the MCP session
+            # manager has to be started here or every MCP request fails.
+            async with mcp_app.lifespan(mcp_app):
+                yield
     finally:
         if task is not None:
             task.cancel()
@@ -138,6 +147,10 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=500, content={"detail": str(exc)})
 
     app.include_router(router, prefix="/api")
+    if read_flag("MCP_ENABLED", default=True):
+        # The MCP endpoint for agents: /mcp/<tenant>. See server/mcp.py.
+        app.state.mcp_app = create_mcp_app()
+        app.mount(MOUNT_PATH, app.state.mcp_app)
     return app
 
 

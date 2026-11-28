@@ -320,6 +320,132 @@ def test_a_pipeline_run_can_be_triggered_and_followed(demo: TestClient) -> None:
     assert demo.get("/api/tenants/dacco/status").json()["pipeline"]["last_run"] is None
 
 
+# ---------------------------------------------------------------------------
+# MCP: the same ontology, as tools, bound to the tenant in the URL
+# ---------------------------------------------------------------------------
+
+_MCP_HEADERS = {"accept": "application/json, text/event-stream"}
+
+
+def _mcp(client: TestClient, tenant: str, method: str, params: dict | None = None):
+    """One stateless JSON-RPC call to a tenant's MCP endpoint."""
+    return client.post(
+        f"/mcp/{tenant}",
+        headers=_MCP_HEADERS,
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+    )
+
+
+def _call(client: TestClient, tenant: str, tool: str, **arguments):
+    """Call a tool; returns ``(is_error, payload)``."""
+    response = _mcp(
+        client, tenant, "tools/call", {"name": tool, "arguments": arguments}
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    text = result["content"][0]["text"]
+    if result.get("isError"):
+        return True, text
+    return False, json.loads(text)
+
+
+def test_mcp_lists_read_only_tools_that_take_no_tenant(demo: TestClient) -> None:
+    """The tenant is the connection's, so no tool may accept one as an argument."""
+    tools = _mcp(demo, "dacco", "tools/list").json()["result"]["tools"]
+
+    assert {tool["name"] for tool in tools} == {
+        "check_readiness", "search_ontology", "list_terms", "get_term",
+        "find_term_path", "list_sql_attributes", "get_sql_attribute", "list_tables",
+        "describe_table",
+    }  # fmt: skip
+    for tool in tools:
+        assert tool["annotations"]["readOnlyHint"] is True, tool["name"]
+        arguments = set(tool["inputSchema"].get("properties", {}))
+        assert not arguments & {"tenant", "tenant_code", "schema"}, tool["name"]
+
+
+def test_mcp_answers_for_the_tenant_in_the_url(demo: TestClient) -> None:
+    for tenant, tables in (("dacco", 11), ("greenco", 10)):
+        is_error, readiness = _call(demo, tenant, "check_readiness")
+        assert not is_error
+        assert readiness["tenant"] == tenant and readiness["ready"] is True
+        assert readiness["ontology"]["tables"] == tables
+
+
+def test_mcp_urls_work_with_and_without_a_trailing_slash(demo: TestClient) -> None:
+    """A redirect on a POST is something not every MCP client follows."""
+    for path in ("/mcp/dacco", "/mcp/dacco/", "/mcp/Dacco"):
+        response = demo.post(
+            path,
+            headers=_MCP_HEADERS,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 200, path
+
+
+def test_mcp_search_then_get_term_gives_what_sql_needs(demo: TestClient) -> None:
+    _, found = _call(
+        demo, "dacco", "search_ontology", query="net revenue after discounts", limit=5
+    )
+    top = found["hits"][0]
+    assert (top["label"], top["name"]) == ("SqlAttribute", "Net Revenue")
+
+    _, listing = _call(demo, "dacco", "list_terms", search="Order Item")
+    term_id = next(i["id"] for i in listing["items"] if i["name"] == "Order Item")
+    is_error, term = _call(demo, "dacco", "get_term", term_id=term_id)
+
+    assert not is_error
+    columns = {a["source_column"] for a in term["column_attributes"]}
+    assert {"quantity", "unit_price", "discount_pct"} <= columns
+    metrics = {m["name"]: m["expression"] for m in term["sql_attributes"]}
+    assert "e2e_dacco_src.order_items" in metrics["Net Revenue"]
+    assert {t["name"] for t in term["related_terms"]} == {"Sales Order", "Product"}
+
+
+def test_mcp_results_leave_out_bookkeeping_fields(demo: TestClient) -> None:
+    """Every field returned is context the agent pays for."""
+    _, listing = _call(demo, "greenco", "list_terms", limit=3)
+    _, tables = _call(demo, "greenco", "list_tables")
+
+    for item in listing["items"]:
+        assert not set(item) & {"zones", "tags", "owner_id", "certification"}
+        assert all(value not in (None, "", []) for value in item.values())
+    assert tables and all("name" in table for table in tables)
+
+
+def test_mcp_never_crosses_tenants(demo: TestClient) -> None:
+    query = "curtailment rate energy mwh offtaker site"
+    _, dacco = _call(demo, "dacco", "search_ontology", query=query, limit=50)
+    _, greenco = _call(demo, "greenco", "search_ontology", query=query, limit=50)
+
+    assert "Curtailment Rate" in _names(greenco["hits"])
+    dacco_names = _names(dacco["hits"]) | _names(dacco.get("name_matches", []))
+    assert not dacco_names & {"Curtailment Rate", "Offtaker", "Site", "Energy Reading"}
+
+    # A GreenCo id, asked of Dacco's endpoint, does not exist.
+    _, listing = _call(demo, "greenco", "list_terms", limit=1)
+    greenco_term = listing["items"][0]["id"]
+    assert _call(demo, "greenco", "get_term", term_id=greenco_term)[0] is False
+    is_error, message = _call(demo, "dacco", "get_term", term_id=greenco_term)
+    assert is_error and "No term" in message
+
+
+def test_mcp_refuses_an_unknown_tenant_and_a_missing_key(
+    demo: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _mcp(demo, "acme", "tools/list").status_code == 404
+
+    monkeypatch.setenv("AUTO_ONTOLOGY_API_KEY", "s3cret")
+    assert _mcp(demo, "dacco", "tools/list").status_code == 401
+    allowed = demo.post(
+        "/mcp/dacco",
+        headers={**_MCP_HEADERS, "x-api-key": "s3cret"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    )
+    assert allowed.status_code == 200
+
+
 def test_resetting_the_semantic_layer_keeps_the_catalog_and_the_other_tenant(
     demo: TestClient,
 ) -> None:

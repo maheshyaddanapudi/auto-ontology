@@ -29,6 +29,7 @@ dependencies = [
     "numpy>=2.5.2",
     "requests>=2.34.2",
     "tqdm>=4.70.0",
+    "fastmcp>=3.2.4,<4",
 ]
 
 [build-system]

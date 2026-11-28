@@ -24,6 +24,7 @@ dependency graph.
 | --- | --- | --- | --- |
 | Alembic | >=1.19.1 | MIT | https://github.com/sqlalchemy/alembic |
 | FastAPI | >=0.141.1 | MIT | https://github.com/fastapi/fastapi |
+| FastMCP | >=3.2.4,<4 | Apache-2.0 | https://github.com/jlowin/fastmcp |
 | HTTPX | >=0.28.1 | BSD-3-Clause | https://github.com/encode/httpx |
 | langchain-core | >=1.6.1 | MIT | https://github.com/langchain-ai/langchain |
 | langchain-openai | >=1.3.0 | MIT | https://github.com/langchain-ai/langchain |

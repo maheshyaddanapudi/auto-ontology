@@ -11,8 +11,8 @@ A multi-tenant ontology layer over PostgreSQL.
 For each tenant it reads a source schema, builds an ontology from it — business
 terms, the columns that hold them, how tables join, named calculations — and
 stores that ontology with its embeddings in pgvector. An agent that lives
-elsewhere reads the ontology over HTTP to ground its questions in the tenant's
-data.
+elsewhere connects over [MCP](#connect-an-agent-mcp), or REST, and reads the
+ontology to ground its questions in the tenant's data.
 
 This repository is only that layer. It has no UI and no built-in answering
 agent, and it talks to model endpoints you host.
@@ -30,7 +30,8 @@ flowchart LR
   agent["Your agent"]
   subgraph svc["Auto Ontology service (FastAPI, :3001)"]
     direction TB
-    api["/api/tenants/{tenant}/..."]
+    mcp["/mcp/{tenant}: read-only MCP tools"]
+    api["/api/tenants/{tenant}/...: REST"]
     pipe["Pipeline: ingest, then compile"]
   end
   subgraph src["Source database (read)"]
@@ -44,12 +45,14 @@ flowchart LR
     o2[("schema greenco: catalog, semantic layer, vectors")]
   end
   models["Model endpoints: chat + embeddings (OpenAI-compatible)"]
-  agent --> api
+  agent --> mcp
+  agent -.-> api
+  mcp --> store
   api --> store
   pipe -- "tables, columns, keys, samples" --> src
   pipe --> store
   pipe --> models
-  api -- "embed the query" --> models
+  mcp -- "embed the query" --> models
 ```
 
 A pipeline run for a tenant has two steps:
@@ -191,11 +194,58 @@ You need [uv](https://docs.astral.sh/uv/) and Docker with Compose v2.
      -d '{"query": "revenue after discounts", "limit": 5}'
    ```
 
-   The same search against `greenco` returns only GreenCo's nodes.
+   The same search against `greenco` returns only GreenCo's nodes. An agent
+   connects to `http://localhost:3001/mcp/dacco`; see
+   [Connect an agent](#connect-an-agent-mcp).
 
 To run the service in a container instead, `docker compose up -d --build`; the
 image's entrypoint also takes `pipeline` and `bootstrap` (with their
 arguments) in place of the default `server`.
+
+## Connect an agent (MCP)
+
+The service is its own [MCP](https://modelcontextprotocol.io) server. Each
+tenant has an endpoint, over streamable HTTP:
+
+```text
+http://<service>:3001/mcp/<tenant>        e.g. http://localhost:3001/mcp/dacco
+```
+
+Point the agent's MCP client at that URL. For a client configured with JSON:
+
+```json
+{
+  "mcpServers": {
+    "dacco-ontology": {
+      "url": "http://localhost:3001/mcp/dacco",
+      "headers": { "x-api-key": "<AUTO_ONTOLOGY_API_KEY, if one is set>" }
+    }
+  }
+}
+```
+
+**The tenant is fixed by the URL, not chosen by the model.** No tool takes a
+tenant argument, so nothing in a prompt can steer an agent that serves Dacco
+into GreenCo's ontology; an agent that serves both is given both URLs, as two
+servers. An unknown tenant is a 404 before any tool runs.
+
+| Tool | Returns |
+| --- | --- |
+| `check_readiness` | Whether the tenant's ontology is usable, and what it holds |
+| `search_ontology` | Terms, columns and named calculations matching a question, by meaning and by name |
+| `list_terms` | The glossary, paged |
+| `get_term` | One term: its tables, its columns with the physical column behind each, its SQL attributes, related terms |
+| `find_term_path` | How two terms join, hop by hop |
+| `list_sql_attributes`, `get_sql_attribute` | Named calculations with their SQL |
+| `list_tables`, `describe_table` | Physical tables: columns, types, foreign keys, and the term each represents |
+
+Every tool is read-only, and none of them runs SQL against the source: the
+agent gets what it needs to write a query, and runs it with its own
+connection. Starting a pipeline run or resetting a semantic layer is an
+operator action and stays on the REST API.
+
+The endpoint is stateless, so it needs no session affinity behind a load
+balancer. `MCP_ENABLED=false` turns it off.
 
 ## API
 
@@ -227,7 +277,7 @@ It returns `hits`, nearest first with a `distance`, and `name_matches`,
 substring matches on names, descriptions and term synonyms.
 
 Set `AUTO_ONTOLOGY_API_KEY` to require that value in an `x-api-key` header on
-every tenant route. Without it there is no authentication, so keep the service
+every tenant route and on the MCP endpoint. Without it there is no authentication, so keep the service
 on a private network.
 
 ## Models
@@ -292,7 +342,7 @@ The suite needs a Postgres with pgvector it can create databases on; without
 | `auto_ontology/tenancy.py` | Tenant configuration and the current-tenant context |
 | `auto_ontology/bootstrap.py` | Provisioning and verifying tenant schemas |
 | `auto_ontology/pipeline/` | Ingest, run tracking, the pipeline runner and its CLI |
-| `auto_ontology/server/` | The FastAPI app and its routes |
+| `auto_ontology/server/` | The FastAPI app: REST routes (`routes.py`), MCP tools (`mcp.py`), the reads both share (`reads.py`) |
 | `auto_ontology/connectors/` | The PostgreSQL source connector |
 | `auto_ontology/catalog/` | Source introspection and the catalog write |
 | `auto_ontology/semantic/` | Semantic compilation |

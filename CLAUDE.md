@@ -19,8 +19,10 @@ All commands run from the repo root:
 | `uv run python -m dev_tools.seed.ontology` | Seed a synthetic semantic layer (replaces the tenant's) |
 | `uv run python -m dev_tools.mock_embeddings` | Local lexical stand-in for the embedding endpoint (:8089) |
 
-The app factory is `create_app()` in `auto_ontology/server/__main__.py`; routes
-live in `auto_ontology/server/routes.py`.
+The app factory is `create_app()` in `auto_ontology/server/__main__.py`. REST
+routes live in `auto_ontology/server/routes.py`, MCP tools in
+`auto_ontology/server/mcp.py` (mounted at `/mcp/<tenant>`), and the composite
+reads both of them serve in `auto_ontology/server/reads.py`.
 
 ## Tenancy Rules
 
@@ -34,6 +36,11 @@ live in `auto_ontology/server/routes.py`.
 - **Use `TenantThreadPoolExecutor`, not `ThreadPoolExecutor`.** A worker thread
   starts with no tenant; the tenant-aware pool carries it over.
   `asyncio.to_thread` already copies it. A bare `threading.Thread` does not.
+- **An MCP tool never takes a tenant argument.** The tenant is the one in the
+  connection's URL, bound by `TenantScope` in `server/mcp.py`. A model picks
+  tool arguments, so a tenant argument would let a prompt cross tenants.
+- **MCP tools are read-only.** Anything that writes or runs the pipeline is a
+  REST route. A new read goes in `reads.py` so REST and MCP answer alike.
 - **Route handlers enter `tenant_context` themselves**, inside the handler. A
   FastAPI dependency cannot: it runs in a different worker thread.
 - **Process-wide caches are keyed by tenant** (engines, source connectors,

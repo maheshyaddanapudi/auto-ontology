@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from auto_ontology.bootstrap import check_tenant, ensure_tenant
+from auto_ontology.server import reads
 from auto_ontology.tenancy import Tenant, get_tenant, list_tenants, tenant_context
 
 # ---------------------------------------------------------------------------
@@ -142,14 +143,6 @@ def tenant_status(
     request: Request, tenant: Tenant = Depends(resolve_tenant)
 ) -> dict[str, Any]:
     """Readiness, pipeline state and what the tenant's ontology holds."""
-    from auto_ontology.dal.datasources import fetch_databases, fetch_sorted_tables
-    from auto_ontology.dal.sql_attributes import list_sql_attributes
-    from auto_ontology.dal.terms import count_terms
-    from auto_ontology.pipeline.history import (
-        get_last_failure_if_most_recent,
-        get_last_successful_run,
-    )
-
     readiness = check_tenant(tenant)
     body: dict[str, Any] = {
         **readiness.as_dict(),
@@ -157,14 +150,7 @@ def tenant_status(
     }
     if readiness.ready:
         with tenant_context(tenant):
-            body["ontology"] = {
-                "databases": [row["name"] for row in fetch_databases()],
-                "tables": len(fetch_sorted_tables()),
-                "terms": count_terms(),
-                "sql_attributes": len(list_sql_attributes()),
-                "last_compile_success_at": get_last_successful_run(),
-                "last_compile_failure_at": get_last_failure_if_most_recent(),
-            }
+            body["ontology"] = reads.ontology_summary()
     return body
 
 
@@ -237,25 +223,11 @@ def get_table(
     table_id: str, tenant: Tenant = Depends(resolve_tenant)
 ) -> dict[str, Any]:
     """One table: its columns, declared keys, joins and the term it represents."""
-    from auto_ontology.dal.datasources import (
-        fetch_columns_for_table,
-        fetch_join_neighbors,
-        fetch_table_context,
-    )
-    from auto_ontology.dal.terms import get_term_record_for_table
-
     with tenant_context(tenant):
-        table = fetch_columns_for_table(table_id)
-        if table is None:
-            raise HTTPException(status_code=404, detail="Table not found")
-        context = fetch_table_context(table_id)
-        return {
-            "id": table_id,
-            **table,
-            "foreign_keys": context.get("fks", []),
-            "joins": fetch_join_neighbors(table_id),
-            "term": get_term_record_for_table(table_id),
-        }
+        table = reads.table_detail(table_id)
+    if table is None:
+        raise HTTPException(status_code=404, detail="Table not found")
+    return table
 
 
 # ---------------------------------------------------------------------------
@@ -287,23 +259,11 @@ def get_term(term_id: str, tenant: Tenant = Depends(resolve_tenant)) -> dict[str
     Its tables, its column attributes (each mapped to a physical column), its
     SQL attributes (named, reviewed calculations) and the terms related to it.
     """
-    from auto_ontology.dal.sql_attributes import fetch_sql_attributes_by_term_id
-    from auto_ontology.dal.terms import (
-        fetch_column_attributes_by_term_id,
-        fetch_related_terms,
-        get_full_term_by_id,
-    )
-
     with tenant_context(tenant):
-        term = get_full_term_by_id(term_id)
-        if term is None:
-            raise HTTPException(status_code=404, detail="Term not found")
-        return {
-            **term,
-            "column_attributes": fetch_column_attributes_by_term_id(term_id),
-            "sql_attributes": fetch_sql_attributes_by_term_id(term_id),
-            "related_terms": fetch_related_terms(term_id),
-        }
+        term = reads.term_detail(term_id)
+    if term is None:
+        raise HTTPException(status_code=404, detail="Term not found")
+    return term
 
 
 @tenant_router.get("/terms/{term_id}/path/{other_term_id}")
@@ -346,37 +306,6 @@ def get_sql_attribute(
 # Search
 # ---------------------------------------------------------------------------
 
-_LAYERS = ("semantic", "data")
-
-
-def _vector_hits(
-    layer: str, query: str, limit: int, labels: list[str] | None
-) -> list[dict[str, Any]]:
-    from auto_ontology.utils.retriever import (
-        get_data_objects_retriever,
-        get_semantic_objects_retriever,
-    )
-
-    retriever = (
-        get_semantic_objects_retriever()
-        if layer == "semantic"
-        else get_data_objects_retriever()
-    )
-    where = {"label": {"$in": labels}} if labels else None
-    hits = retriever.query(query, top_k=limit, vdb_kwargs={"where": where})
-    return [
-        {
-            "layer": layer,
-            "id": hit["metadata"].get("id"),
-            "label": hit["metadata"].get("label"),
-            "name": hit["metadata"].get("name"),
-            "text": hit["text"],
-            "distance": round(hit["_distance"], 4),
-            "metadata": hit["metadata"],
-        }
-        for hit in hits
-    ]
-
 
 @tenant_router.post("/search")
 def search(
@@ -389,49 +318,19 @@ def search(
     matches on names, descriptions and term synonyms -- what finds an exact
     identifier that an embedding ranks poorly.
     """
-    from auto_ontology.dal.search import (
-        SEARCH_OBJECT_TYPES,
-        fetch_global_search,
-        search_tokens,
-        synonym_word_tokens,
-    )
-
-    unknown = [layer for layer in body.layers if layer not in _LAYERS]
-    if unknown:
-        raise HTTPException(
-            status_code=422, detail=f"Unknown layer(s) {unknown}; use {list(_LAYERS)}"
-        )
     with tenant_context(tenant):
-        hits: list[dict[str, Any]] = []
-        for layer in dict.fromkeys(body.layers):
-            try:
-                hits.extend(_vector_hits(layer, body.query, body.limit, body.labels))
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Vector search failed ({layer} layer): {exc}"[:300],
-                ) from exc
-        hits.sort(key=lambda hit: hit["distance"])
-
-        name_matches: list[dict[str, Any]] = []
-        tokens = search_tokens(body.query)
-        if body.include_name_matches and tokens:
-            object_types = (
-                set(body.labels) & set(SEARCH_OBJECT_TYPES)
-                if body.labels
-                else set(SEARCH_OBJECT_TYPES)
+        try:
+            return reads.search_ontology(
+                body.query,
+                limit=body.limit,
+                layers=body.layers,
+                labels=body.labels,
+                include_name_matches=body.include_name_matches,
             )
-            if object_types:
-                name_matches = fetch_global_search(
-                    tokens,
-                    object_types,
-                    include_description=True,
-                    synonym_tokens=synonym_word_tokens(body.query),
-                    limit=body.limit,
-                )
-    return {"hits": hits[: body.limit], "name_matches": name_matches}
+        except reads.UnknownLayerError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except reads.VectorSearchError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 router.include_router(tenant_router)
